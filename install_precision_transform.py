@@ -156,7 +156,11 @@ def install():
 
 def onMayaDroppedPythonFile(*args):
     try:
-        message = "Installed: v{}".format(install())
+        message = (
+            "Installed: v{}\n\n"
+            "Maya may ask once to verify userSetup.py. This is\n"
+            "expected: the panel was added to Maya startup."
+        ).format(install())
     except Exception as exc:
         message = "Installation failed:\n{}".format(exc)
 

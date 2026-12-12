@@ -1,5 +1,5 @@
 {
-  "version": "1.0.0",
-  "notes": "First release with the UPDATE button.",
-  "sha256": "0c44caae992dcde721faae89efa2a94ca33fc75180f8fd63f4a51edce344a655"
+  "version": "1.0.1",
+  "notes": "Bridge works on many more cases. New INSTANCE > OBJECT button. XYZ, Duplicate Face, Checker Map and Edge > Curve fixes. Faster panel on big selections.",
+  "sha256": "36bcc0bbb6a9a9f662deffe53cf086d056c522569c33fa7d9f93073cd901acf3"
 }

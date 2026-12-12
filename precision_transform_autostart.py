@@ -5,7 +5,7 @@
 # ME_UV_DISPLAY_DENSITY_FIX
 
 # Written by the publish tool. Keep the format.
-__version__ = "1.0.0"
+__version__ = "1.0.1"
 UPDATE_REPO = "erenucum/precision-transform-live"
 
 import maya.cmds as cmds
@@ -59,8 +59,51 @@ class PrecisionTransformLive:
             if ".e[" in item
         ]
 
-    def get_position(self):
-        items = self.selection()
+    def raw_selection(self):
+        # Ranges like vtx[0:9000] stay packed: much faster.
+        return cmds.ls(selection=True, long=True) or []
+
+    def top_objects(self, items):
+        """Skip objects whose parent is selected too.
+
+        They already move together with the parent.
+        """
+        chosen = set(items)
+        result = []
+
+        for item in items:
+            parts = item.split("|")
+
+            if not any(
+                "|".join(parts[:i]) in chosen
+                for i in range(2, len(parts))
+            ):
+                result.append(item)
+
+        return result
+
+    def component_count(self, items):
+        total = 0
+
+        for item in items:
+            size = 1
+
+            for part in item.split("[")[1:]:
+                part = part.split("]")[0]
+
+                if ":" in part:
+                    first, last = part.split(":")[:2]
+
+                    if first.isdigit() and last.isdigit():
+                        size *= int(last) - int(first) + 1
+
+            total += size
+
+        return total
+
+    def get_position(self, items=None):
+        if items is None:
+            items = self.raw_selection()
 
         if not items:
             return None
@@ -69,15 +112,8 @@ class PrecisionTransformLive:
             item for item in items if "." in item
         ]
 
-        objects = [
-            item for item in items
-            if "." not in item
-        ]
-
-        if components and objects:
+        if components and len(components) != len(items):
             return None
-
-        points = []
 
         if components:
             verts = cmds.polyListComponentConversion(
@@ -85,44 +121,34 @@ class PrecisionTransformLive:
                 toVertex=True
             )
 
-            verts = cmds.ls(
-                verts,
-                flatten=True,
-                long=True
-            ) or []
-
-            verts = list(dict.fromkeys(verts))
-
-            # Avoid expensive live updates on huge selections.
-            if len(verts) > 2500:
+            if not verts:
                 return None
 
-            for vertex in verts:
-                points.append(
-                    cmds.pointPosition(
-                        vertex,
-                        world=True
-                    )
-                )
+            values = cmds.xform(
+                verts,
+                query=True,
+                worldSpace=True,
+                translation=True
+            )
 
         else:
-            for obj in objects:
-                points.append(
-                    cmds.xform(
-                        obj,
-                        query=True,
-                        worldSpace=True,
-                        rotatePivot=True
-                    )
-                )
+            values = []
 
-        if not points:
+            for obj in self.top_objects(items):
+                values.extend(cmds.xform(
+                    obj,
+                    query=True,
+                    worldSpace=True,
+                    rotatePivot=True
+                ))
+
+        if not values:
             return None
 
-        count = float(len(points))
+        count = len(values) / 3.0
 
         return [
-            sum(p[i] for p in points) / count
+            sum(values[i::3]) / count
             for i in range(3)
         ]
 
@@ -181,7 +207,7 @@ class PrecisionTransformLive:
             return
 
         try:
-            selection = tuple(self.selection())
+            selection = tuple(self.raw_selection())
 
             if self.mode() == 2:
                 state = (selection, "offset")
@@ -190,7 +216,17 @@ class PrecisionTransformLive:
                 self.last_state = state
                 return
 
-            position = self.get_position()
+            # Huge selections: read once, not four times a second.
+            large = self.component_count(
+                x for x in selection if "." in x
+            ) > 2500
+
+            if large and self.last_state and (
+                self.last_state[0] == selection
+            ):
+                return
+
+            position = self.get_position(list(selection))
 
             state = (
                 selection,
@@ -215,16 +251,22 @@ class PrecisionTransformLive:
         if self.updating:
             return
 
-        items = self.selection()
+        items = self.raw_selection()
         if not items:
             return
 
         opened = False
 
         try:
-            current = self.get_position()
+            current = self.get_position(items)
             if current is None:
+                self.warning(
+                    "Select only objects, or only polygon components."
+                )
                 return
+
+            if "." not in items[0]:
+                items = self.top_objects(items)
 
             value = cmds.floatField(
                 self.fields[axis],
@@ -354,7 +396,10 @@ class PrecisionTransformLive:
         operation_error = None
 
         try:
-            cmds.undoInfo(openChunk=True)
+            cmds.undoInfo(
+                openChunk=True,
+                chunkName="ME Connect"
+            )
             undo_open = True
 
             cmds.select(edges, replace=True)
@@ -402,7 +447,7 @@ class PrecisionTransformLive:
 
             # Roll back the unsuccessful operation.
             try:
-                cmds.undo()
+                self._rollback_chunk("ME Connect")
             except Exception:
                 pass
 
@@ -442,57 +487,772 @@ class PrecisionTransformLive:
     # ----------------------------
 
 
-    def bridge_edges(self, *args):
-        import maya.cmds as cmds
-        import maya.api.OpenMaya as om
-        from collections import Counter, defaultdict
+    # ----------------------------
+    # MESH HELPERS (v1.0.1)
+    # ----------------------------
 
-        sel = cmds.ls(
-            sl=True, fl=True, long=True
+    def _mesh_fn(self, node):
+        """MFnMesh for one exact path (transform or shape)."""
+        import maya.api.OpenMaya as om
+
+        if cmds.nodeType(node) != "mesh":
+            shapes = cmds.listRelatives(
+                node,
+                shapes=True,
+                noIntermediate=True,
+                fullPath=True,
+                type="mesh"
+            ) or []
+
+            if len(shapes) != 1:
+                raise RuntimeError("Expected one mesh shape.")
+
+            node = shapes[0]
+
+        sel = om.MSelectionList()
+        sel.add(node)
+        return om.MFnMesh(sel.getDagPath(0))
+
+    def _mesh_transform(self, node):
+        node = cmds.ls(node, long=True)[0]
+
+        if cmds.nodeType(node) == "mesh":
+            return cmds.listRelatives(
+                node, parent=True, fullPath=True
+            )[0]
+
+        return node
+
+    def _is_shared(self, node):
+        """True if the DAG node itself has several parents."""
+        import maya.api.OpenMaya as om
+
+        sel = om.MSelectionList()
+        sel.add(node)
+        return om.MFnDagNode(sel.getDagPath(0)).parentCount() > 1
+
+    def _shared_levels(self, node):
+        """Instanced nodes on the path, from the top down."""
+        parts = node.split("|")[1:]
+
+        return [
+            path for path in (
+                "|" + "|".join(parts[:i + 1])
+                for i in range(len(parts))
+            )
+            if self._is_shared(path)
+        ]
+
+    def _is_instanced(self, node):
+        shapes = cmds.listRelatives(
+            node, shapes=True, fullPath=True
         ) or []
 
-        edges = [x for x in sel if ".e[" in x]
-        faces = [x for x in sel if ".f[" in x]
+        return bool(self._shared_levels(node)) or any(
+            self._is_shared(s) for s in shapes
+        )
 
-        # Native border edge bridge
-        if edges and len(edges) == len(sel):
-            try:
-                self.edge_mesh(edges)
-                cmds.polyBridgeEdge(
-                    *edges,
-                    divisions=0,
-                    constructionHistory=True
+    def _split_transform(self, path):
+        """Give this path its own copy of a shared transform."""
+        name = path.rsplit("|", 1)[1]
+        copy = cmds.duplicate(path, returnRootsOnly=True)[0]
+        copy = cmds.ls(copy, long=True)[0]
+        cmds.parent(path, removeObject=True)
+        cmds.rename(copy, name)
+
+    def _split_shapes(self, node):
+        """Give this transform its own shapes.
+
+        The transform itself stays, so its name, animation,
+        layers and children are kept.
+        """
+        shapes = cmds.listRelatives(
+            node, shapes=True, fullPath=True
+        ) or []
+
+        shared = [
+            i for i, s in enumerate(shapes) if self._is_shared(s)
+        ]
+
+        if not shared:
+            return False
+
+        copy = cmds.duplicate(node, returnRootsOnly=True)[0]
+        copy = cmds.ls(copy, long=True)[0]
+
+        new_shapes = cmds.listRelatives(
+            copy, shapes=True, fullPath=True
+        ) or []
+
+        # Unused history shapes may be dropped by duplicate.
+        visible = [
+            i for i in shared
+            if not cmds.getAttr(shapes[i] + ".intermediateObject")
+        ]
+
+        new_visible = [
+            s for s in new_shapes
+            if not cmds.getAttr(s + ".intermediateObject")
+        ]
+
+        all_visible = [
+            i for i, s in enumerate(shapes)
+            if not cmds.getAttr(s + ".intermediateObject")
+        ]
+
+        if len(new_visible) != len(all_visible):
+            raise RuntimeError("Instance shape copy failed.")
+
+        pairs = [
+            (shapes[i], new_visible[all_visible.index(i)])
+            for i in visible
+        ]
+
+        for old, new in pairs:
+            name = old.rsplit("|", 1)[1]
+            cmds.parent(old, shape=True, removeObject=True)
+            moved = cmds.parent(
+                new, node, shape=True, relative=True
+            )[0]
+            cmds.rename(
+                cmds.ls(node + "|" + moved.rsplit("|", 1)[-1],
+                        long=True)[0],
+                name
+            )
+
+        # Shared history shapes are not needed by the copy.
+        for i in shared:
+            if i not in visible and cmds.objExists(shapes[i]):
+                cmds.parent(
+                    shapes[i], shape=True, removeObject=True
                 )
-            except Exception as exc:
-                self.warning(str(exc))
+
+        cmds.delete(copy)
+        return True
+
+    def _make_unique(self, node):
+        """Turn one instance (and everything below) into objects."""
+        changed = False
+
+        while True:
+            levels = self._shared_levels(node)
+
+            if not levels:
+                break
+
+            self._split_transform(levels[0])
+            changed = True
+
+        if self._split_shapes(node):
+            changed = True
+
+        for child in cmds.listRelatives(
+            node, children=True, fullPath=True, type="transform"
+        ) or []:
+            if self._make_unique(child):
+                changed = True
+
+        return changed
+
+    def _rollback_chunk(self, chunk):
+        # Only undo our own step, never the user's work.
+        if cmds.undoInfo(query=True, undoName=True) == chunk:
+            cmds.undo()
+
+    def instance_to_object(self, *args):
+        nodes = cmds.ls(
+            selection=True, objectsOnly=True, long=True
+        ) or []
+
+        nodes = list(dict.fromkeys(
+            self._mesh_transform(n) for n in nodes
+            if cmds.objectType(n, isAType="dagNode")
+        ))
+
+        nodes = [
+            n for n in nodes
+            if not any(
+                n.startswith(o + "|") for o in nodes if o != n
+            )
+        ]
+
+        if not nodes:
+            self.warning("Select instanced objects first.")
             return
 
-        if (
-            len(faces) < 2
-            or len(faces) % 2
-            or len(faces) != len(sel)
-        ):
+        import uuid
+
+        chunk = "ME Instance " + uuid.uuid4().hex[:8]
+        error = None
+        count = 0
+
+        cmds.undoInfo(openChunk=True, chunkName=chunk)
+
+        try:
+            for node in nodes:
+                if self._make_unique(node):
+                    count += 1
+
+            cmds.select(nodes, replace=True)
+
+        except Exception as exc:
+            error = exc
+
+        finally:
+            cmds.undoInfo(closeChunk=True)
+
+        if error is not None:
+            self._rollback_chunk(chunk)
+            self.warning("Instance to Object: " + str(error))
+        elif count:
+            self.info(
+                "{} instance(s) converted to objects".format(count)
+            )
+        else:
+            self.warning("Selection has no instances.")
+
+    # ----------------------------
+    # BRIDGE (v1.0.1)
+    # ----------------------------
+
+    def bridge_edges(self, *args):
+        import uuid
+
+        sel = cmds.ls(
+            selection=True, flatten=True, long=True
+        ) or []
+
+        kind = ".f[" if sel and ".f[" in sel[0] else ".e["
+
+        if not sel or any(kind not in x for x in sel):
             self.warning(
-                "Select matching front/back faces."
+                "Bridge: Select two face groups, "
+                "or two sets of border edges."
             )
             return
 
-        meshes = {x.split(".f[")[0] for x in faces}
-
-        if len(meshes) != 1:
-            self.warning("Select faces on one mesh.")
-            return
-
-        if not cmds.undoInfo(q=True, state=True):
+        if not cmds.undoInfo(query=True, state=True):
             self.warning("Enable Undo first.")
             return
 
-        mesh = next(iter(meshes))
+        groups = {}
 
-        if cmds.nodeType(mesh) == "mesh":
-            mesh = cmds.listRelatives(
-                mesh, parent=True, fullPath=True
-            )[0]
+        for item in sel:
+            obj, index = item.rsplit(kind, 1)
+            groups.setdefault(
+                obj, []
+            ).append(int(index[:-1]))
+
+        groups = {
+            self._mesh_transform(obj): ids
+            for obj, ids in groups.items()
+        }
+
+        if len(groups) > 2:
+            self.warning("Bridge: Select parts of two objects at most.")
+            return
+
+        combine = len(groups) == 2
+        unique = combine
+
+        if combine:
+            if cmds.confirmDialog(
+                title="Precision Bridge",
+                message=(
+                    "The selection is on two objects.\n"
+                    "Combine them into one object and bridge?"
+                ),
+                button=["Combine", "Cancel"],
+                defaultButton="Combine",
+                cancelButton="Cancel",
+                dismissString="Cancel"
+            ) != "Combine":
+                return
+
+        elif self._is_instanced(next(iter(groups))):
+            answer = cmds.confirmDialog(
+                title="Precision Bridge",
+                message=(
+                    "This object is an instance.\n"
+                    "Bridge will change ALL copies."
+                ),
+                button=["Make Unique", "Change All", "Cancel"],
+                defaultButton="Make Unique",
+                cancelButton="Cancel",
+                dismissString="Cancel"
+            )
+
+            if answer not in ("Make Unique", "Change All"):
+                return
+
+            unique = answer == "Make Unique"
+
+        if kind == ".f[":
+            # Exact hole method first, then the general one.
+            methods = [self._bridge_hole, self._bridge_loops]
+        else:
+            methods = [self._bridge_loops]
+
+        error = None
+
+        for method in methods:
+            error = None
+            chunk = "ME Bridge " + uuid.uuid4().hex[:8]
+            cmds.undoInfo(openChunk=True, chunkName=chunk)
+
+            try:
+                if unique:
+                    for obj in groups:
+                        self._make_unique(obj)
+
+                if combine:
+                    mesh, ids = self._combine_for_bridge(
+                        groups, kind
+                    )
+                else:
+                    mesh, ids = next(iter(groups.items()))
+
+                material = self._face_material(
+                    mesh, ids[0] if kind == ".f[" else 0
+                )
+
+                count = method(mesh, ids, kind)
+                self._fill_material(mesh, material)
+                cmds.select(mesh, replace=True)
+
+            except Exception as exc:
+                error = exc
+
+            finally:
+                cmds.undoInfo(closeChunk=True)
+
+            if error is None:
+                self.info(
+                    "Bridge: {} pair(s) completed".format(count)
+                )
+                return
+
+            self._rollback_chunk(chunk)
+
+            # Undo restores the mesh; restore the selection too.
+            try:
+                cmds.select(sel, replace=True)
+            except Exception:
+                pass
+
+        self.warning("Bridge: " + str(error))
+
+    def _combine_for_bridge(self, groups, kind):
+        offset = 0
+        ids = []
+
+        for obj, indices in groups.items():
+            if cmds.listRelatives(
+                obj, children=True, type="transform"
+            ):
+                raise RuntimeError(
+                    "Unparent child objects before combining."
+                )
+
+            ids.extend(i + offset for i in indices)
+
+            fn = self._mesh_fn(obj)
+            offset += (
+                fn.numPolygons if kind == ".f[" else fn.numEdges
+            )
+
+        first = next(iter(groups))
+        parent, name = first.rsplit("|", 1)
+
+        # Maya deletes a group that becomes empty: hold it open.
+        holder = None
+
+        if parent:
+            holder = cmds.ls(cmds.createNode(
+                "transform", parent=parent, skipSelect=True
+            ), long=True)[0]
+
+        mesh = cmds.polyUnite(
+            *groups, constructionHistory=False
+        )[0]
+
+        if holder:
+            mesh = cmds.parent(mesh, parent)[0]
+            cmds.delete(holder)
+
+        if not cmds.objExists(first):
+            mesh = cmds.rename(mesh, name)
+
+        return cmds.ls(mesh, long=True)[0], ids
+
+    def _face_material(self, mesh, face):
+        import maya.api.OpenMaya as om
+
+        fn = self._mesh_fn(mesh)
+        groups, indices = fn.getConnectedShaders(
+            fn.dagPath().instanceNumber()
+        )
+
+        if face < len(indices) and indices[face] >= 0:
+            return om.MFnDependencyNode(
+                groups[indices[face]]
+            ).name()
+
+        return None
+
+    def _fill_material(self, mesh, material):
+        """Faces made by Bridge must not stay without material."""
+        if not material:
+            return
+
+        fn = self._mesh_fn(mesh)
+        _, indices = fn.getConnectedShaders(
+            fn.dagPath().instanceNumber()
+        )
+
+        missing = [
+            "{}.f[{}]".format(fn.fullPathName(), i)
+            for i, index in enumerate(indices) if index < 0
+        ]
+
+        if missing:
+            cmds.sets(missing, edit=True, forceElement=material)
+
+    def _bridge_loops(self, mesh, ids, kind):
+        """Connect openings of any size, shape or direction."""
+        import math
+        import maya.api.OpenMaya as om
+
+        def read():
+            fn = self._mesh_fn(mesh)
+            counts, flat = fn.getVertices()
+            polys = []
+            at = 0
+
+            for n in counts:
+                polys.append(list(flat[at:at + n]))
+                at += n
+
+            return fn, fn.getPoints(om.MSpace.kWorld), polys
+
+        def sides(loop):
+            return [
+                (v, loop[(i + 1) % len(loop)])
+                for i, v in enumerate(loop)
+            ]
+
+        def problems(polys):
+            """Edges used twice in one direction (bad topology)."""
+            seen = {}
+
+            for loop in polys:
+                for side in sides(loop):
+                    seen[side] = seen.get(side, 0) + 1
+
+            return sum(n - 1 for n in seen.values() if n > 1)
+
+        def chain(directed):
+            """Directed edges -> [(vertices, closed)]."""
+            after = dict(directed)
+
+            if len(after) != len(directed) or len(
+                set(after.values())
+            ) != len(directed):
+                raise RuntimeError(
+                    "The selection touches itself at a corner."
+                )
+
+            result = []
+
+            while after:
+                ends = set(after.values())
+                start = next(
+                    (v for v in after if v not in ends),
+                    next(iter(after))
+                )
+                line = [start]
+                v = after.pop(start)
+
+                while v != start:
+                    line.append(v)
+                    if v not in after:
+                        break
+                    v = after.pop(v)
+
+                result.append((line, v == start))
+
+            return result
+
+        fn, pts, polys = read()
+        loops = []
+        remove = set()
+
+        if kind == ".f[":
+            remove = set(ids)
+            by_edge = {}
+
+            for fid in remove:
+                for a, b in sides(polys[fid]):
+                    by_edge.setdefault(
+                        (min(a, b), max(a, b)), []
+                    ).append(fid)
+
+            left = set(remove)
+
+            while left:
+                stack = [left.pop()]
+                island = []
+
+                while stack:
+                    fid = stack.pop()
+                    island.append(fid)
+
+                    for a, b in sides(polys[fid]):
+                        for other in by_edge[(min(a, b), max(a, b))]:
+                            if other in left:
+                                left.remove(other)
+                                stack.append(other)
+
+                directed = {
+                    s for f in island for s in sides(polys[f])
+                }
+
+                outline = chain([
+                    s for s in directed
+                    if (s[1], s[0]) not in directed
+                ])
+
+                if len(outline) != 1 or not outline[0][1]:
+                    raise RuntimeError(
+                        "Each face group must have one outline "
+                        "(no hole inside it)."
+                    )
+
+                loops.append(outline[0][0])
+
+            used = {
+                v for i, p in enumerate(polys)
+                if i not in remove for v in p
+            }
+
+            if not all(v in used for l in loops for v in l):
+                raise RuntimeError(
+                    "Selected faces are at an open end of the mesh. "
+                    "Select the border edges instead."
+                )
+
+        else:
+            directed = {s for p in polys for s in sides(p)}
+            wanted = []
+
+            for eid in ids:
+                a, b = fn.getEdgeVertices(eid)
+
+                if (a, b) in directed and (b, a) not in directed:
+                    wanted.append((b, a))
+                elif (b, a) in directed and (a, b) not in directed:
+                    wanted.append((a, b))
+                else:
+                    raise RuntimeError(
+                        "Edge bridge needs open border edges. "
+                        "Select faces to bridge closed surfaces."
+                    )
+
+            chains = chain(wanted)
+
+            if len(chains) == 2:
+                counts = [
+                    len(l) if closed else len(l) - 1
+                    for l, closed in chains
+                ]
+
+                if counts[0] != counts[1]:
+                    raise RuntimeError(
+                        "Edge counts differ: {} and {}. "
+                        "Make both sides equal.".format(*counts)
+                    )
+
+            if not all(closed for _, closed in chains):
+                before = fn.numPolygons
+
+                try:
+                    cmds.polyBridgeEdge(
+                        *["{}.e[{}]".format(mesh, i) for i in ids],
+                        divisions=0,
+                        constructionHistory=True
+                    )
+                except Exception:
+                    raise RuntimeError(
+                        "Maya cannot bridge these edges. Select "
+                        "two border rows with equal edge counts."
+                    )
+
+                if self._mesh_fn(mesh).numPolygons <= before:
+                    raise RuntimeError("No faces were created.")
+
+                return 1
+
+            loops = [l for l, _ in chains]
+
+        if len(loops) < 2 or len(loops) % 2:
+            raise RuntimeError(
+                "Found {} separate opening(s). Select them in "
+                "pairs that do not touch.".format(len(loops))
+            )
+
+        # ---------------------------------
+        # PAIR OPENINGS
+        # ---------------------------------
+
+        def center(loop):
+            total = om.MVector()
+            for v in loop:
+                total += om.MVector(pts[v])
+            return total / len(loop)
+
+        def normal(loop):
+            total = om.MVector()
+            c = center(loop)
+            for a, b in sides(loop):
+                total += (
+                    (om.MVector(pts[a]) - c)
+                    ^ (om.MVector(pts[b]) - c)
+                )
+            if total.length() < 1e-12:
+                raise RuntimeError("An opening has no area.")
+            return total.normal()
+
+        centers = [center(l) for l in loops]
+        normals = [normal(l) for l in loops]
+
+        def score(i, j):
+            # Near openings that look in opposite directions.
+            return (centers[i] - centers[j]).length() * (
+                2.0 + normals[i] * normals[j]
+            )
+
+        best = [
+            min(
+                (j for j in range(len(loops)) if j != i),
+                key=lambda j: score(i, j)
+            )
+            for i in range(len(loops))
+        ]
+
+        if any(best[best[i]] != i for i in range(len(loops))):
+            raise RuntimeError(
+                "Cannot tell which openings belong together. "
+                "Bridge two at a time."
+            )
+
+        quads = []
+        pairs = [(i, j) for i, j in enumerate(best) if i < j]
+
+        for i, j in pairs:
+            a, b = loops[i], loops[j]
+            n = len(a)
+
+            if len(b) != n:
+                raise RuntimeError(
+                    "Edge counts differ: {} and {}. "
+                    "Make both openings equal.".format(n, len(b))
+                )
+
+            # Turn A to face B, so the bridge does not twist.
+            target = normals[j] * -1.0
+            dot = max(-1.0, min(1.0, normals[i] * target))
+            axis = normals[i] ^ target
+
+            if axis.length() < 1e-4:
+                axis = normals[i] ^ (centers[j] - centers[i])
+
+                if axis.length() < 1e-6:
+                    axis = normals[i] ^ (
+                        om.MVector(pts[a[0]]) - centers[i]
+                    )
+
+            turn = om.MQuaternion(math.acos(dot), axis.normal())
+
+            pa = [
+                (om.MVector(pts[v]) - centers[i]).rotateBy(turn)
+                for v in a
+            ]
+            pb = [om.MVector(pts[v]) - centers[j] for v in b]
+
+            def cost(shift):
+                return sum(
+                    (pa[k] - pb[(shift - k) % n]) *
+                    (pa[k] - pb[(shift - k) % n])
+                    for k in range(n)
+                )
+
+            shift = min(range(n), key=cost)
+
+            for k in range(n):
+                quads.append([
+                    a[k],
+                    a[(k + 1) % n],
+                    b[(shift - k - 1) % n],
+                    b[(shift - k) % n]
+                ])
+
+        # ---------------------------------
+        # APPLY
+        # ---------------------------------
+
+        bad_before = problems(polys)
+        kept = len(polys) - len(remove)
+
+        if remove:
+            used_before = {v for p in polys for v in p}
+            gone = sorted(used_before - used)
+
+            cmds.polyDelFacet(
+                *["{}.f[{}]".format(mesh, i) for i in sorted(remove)],
+                constructionHistory=True
+            )
+
+            import bisect
+
+            _, new_pts, _ = read()
+            renumber = {}
+
+            for v in {v for q in quads for v in q}:
+                w = v - bisect.bisect_left(gone, v)
+
+                if w >= len(new_pts) or (
+                    om.MVector(new_pts[w]) - om.MVector(pts[v])
+                ).length() > 1e-4:
+                    raise RuntimeError("Vertex tracking failed.")
+
+                renumber[v] = w
+
+            quads = [[renumber[v] for v in q] for q in quads]
+
+        for quad in quads:
+            cmds.select(mesh, replace=True)
+            cmds.polyAppendVertex(
+                append=quad,
+                texture=1,
+                constructionHistory=True
+            )
+
+        _, _, final = read()
+
+        if len(final) != kept + len(quads):
+            raise RuntimeError("Some faces could not be created.")
+
+        if problems(final) > bad_before:
+            raise RuntimeError(
+                "These faces would overlap existing geometry."
+            )
+
+        return len(pairs)
+
+    def _bridge_hole(self, mesh, ids, kind):
+        """Exact method: cut holes through a closed solid."""
+        import maya.api.OpenMaya as om
+        from collections import Counter, defaultdict
 
         def read_mesh():
             shapes = cmds.listRelatives(
@@ -583,374 +1343,298 @@ class PrecisionTransformLive:
                         "Inconsistent polygon winding."
                     )
 
-        try:
-            fn, pts, polys = read_mesh()
+        fn, pts, polys = read_mesh()
 
-            point_keys = [key(p) for p in pts]
+        point_keys = [key(p) for p in pts]
 
-            # Avoid ambiguous vertex tracking.
-            if len(set(point_keys)) != len(point_keys):
+        # Avoid ambiguous vertex tracking.
+        if len(set(point_keys)) != len(point_keys):
+            raise RuntimeError(
+                "Coincident vertices found. "
+                "Run Mesh Check first."
+            )
+
+        # Face mode expects a closed solid.
+        validate(polys)
+
+        data = {}
+
+        for fid in ids:
+
+            loop = polys[fid]
+
+            if len(loop) != 4:
                 raise RuntimeError(
-                    "Coincident vertices found. "
-                    "Run Mesh Check first."
+                    "Bridge V6 expects quad faces."
                 )
 
-            ids = [
-                int(f.rsplit(".f[", 1)[1][:-1])
-                for f in faces
-            ]
+            center = om.MVector(
+                sum(pts[v].x for v in loop) / 4,
+                sum(pts[v].y for v in loop) / 4,
+                sum(pts[v].z for v in loop) / 4
+            )
 
-            # Face mode expects a closed solid.
-            validate(polys)
+            normal = fn.getPolygonNormal(
+                fid, om.MSpace.kWorld
+            ).normal()
 
-            data = {}
+            data[fid] = (loop, center, normal)
 
-            for fid in ids:
+        # -------------------------------------
+        # MATCH OPPOSITE FACE LOOPS
+        # -------------------------------------
 
-                loop = polys[fid]
+        candidates = defaultdict(list)
 
-                if len(loop) != 4:
-                    raise RuntimeError(
-                        "Bridge V6 expects quad faces."
-                    )
+        for i, fa in enumerate(ids):
 
-                center = om.MVector(
-                    sum(pts[v].x for v in loop) / 4,
-                    sum(pts[v].y for v in loop) / 4,
-                    sum(pts[v].z for v in loop) / 4
-                )
+            a, ca, na = data[fa]
 
-                normal = fn.getPolygonNormal(
-                    fid, om.MSpace.kWorld
-                ).normal()
+            for fb in ids[i + 1:]:
 
-                data[fid] = (loop, center, normal)
+                b, cb, nb = data[fb]
 
-            # -------------------------------------
-            # MATCH OPPOSITE FACE LOOPS
-            # -------------------------------------
-
-            candidates = defaultdict(list)
-
-            for i, fa in enumerate(ids):
-
-                a, ca, na = data[fa]
-
-                for fb in ids[i + 1:]:
-
-                    b, cb, nb = data[fb]
-
-                    if na * nb > -0.95:
-                        continue
-
-                    if set(a) & set(b):
-                        continue
-
-                    delta = cb - ca
-
-                    # Both surfaces must face outward.
-                    if delta * na >= -0.000001:
-                        continue
-
-                    lateral = (
-                        delta - na * (delta * na)
-                    ).length()
-
-                    shortest = min(
-                        (pts[a[k]] -
-                         pts[a[(k+1) % 4]]).length()
-                        for k in range(4)
-                    )
-
-                    tolerance = max(
-                        0.00001, shortest * 0.02
-                    )
-
-                    if lateral > tolerance:
-                        continue
-
-                    reverse_b = list(reversed(b))
-                    options = []
-
-                    for shift in range(4):
-
-                        aligned = (
-                            reverse_b[shift:] +
-                            reverse_b[:shift]
-                        )
-
-                        error = max(
-                            (pts[vb] - pts[va] - delta)
-                            .length()
-                            for va, vb in zip(a, aligned)
-                        )
-
-                        options.append((error, aligned))
-
-                    error, aligned = min(
-                        options, key=lambda x: x[0]
-                    )
-
-                    if error > tolerance:
-                        continue
-
-                    candidates[fa].append(
-                        (fb, a, aligned)
-                    )
-
-                    candidates[fb].append(
-                        (fa, aligned, a)
-                    )
-
-            pairs = []
-            used = set()
-
-            for fid in ids:
-
-                if fid in used:
+                if na * nb > -0.95:
                     continue
 
-                matches = candidates[fid]
-
-                if len(matches) != 1:
-                    raise RuntimeError(
-                        "Missing or ambiguous face pair."
-                    )
-
-                other, a, b = matches[0]
-
-                if len(candidates[other]) != 1:
-                    raise RuntimeError(
-                        "Ambiguous opposite face."
-                    )
-
-                pairs.append((a, b))
-                used.update((fid, other))
-
-            # -------------------------------------
-            # PLAN NEW TOPOLOGY BEFORE EDITING
-            # -------------------------------------
-
-            remove = set(ids)
-            pending = {}
-
-            for a, b in pairs:
-
-                for i in range(4):
-
-                    j = (i + 1) % 4
-
-                    quad = [
-                        a[i], a[j], b[j], b[i]
-                    ]
-
-                    sig = signature(quad)
-
-                    # Adjacent selected holes share
-                    # an internal wall. Cancel it.
-
-                    if sig in pending:
-
-                        if not opposite(
-                            pending[sig], quad
-                        ):
-                            raise RuntimeError(
-                                "Conflicting bridge faces."
-                            )
-
-                        del pending[sig]
-
-                    else:
-                        pending[sig] = quad
-
-            # Remove matching existing inner walls
-            # instead of creating duplicate surfaces.
-
-            existing = {
-                signature(loop): fid
-                for fid, loop in enumerate(polys)
-                if fid not in remove
-            }
-
-            for sig, quad in list(pending.items()):
-
-                if sig not in existing:
+                if set(a) & set(b):
                     continue
 
-                fid = existing[sig]
+                delta = cb - ca
 
-                if not opposite(polys[fid], quad):
-                    raise RuntimeError(
-                        "Existing wall orientation conflict."
-                    )
+                # Both surfaces must face outward.
+                if delta * na >= -0.000001:
+                    continue
 
-                remove.add(fid)
-                del pending[sig]
+                lateral = (
+                    delta - na * (delta * na)
+                ).length()
 
-            retained = [
-                loop for fid, loop in enumerate(polys)
-                if fid not in remove
-            ]
-
-            planned = retained + list(pending.values())
-
-            # Validate all planned connections
-            # before modifying the actual mesh.
-
-            validate(planned)
-
-            retained_vertices = {
-                v for loop in retained for v in loop
-            }
-
-            required_vertices = {
-                v for loop in pending.values()
-                for v in loop
-            }
-
-            if not required_vertices.issubset(
-                retained_vertices
-            ):
-                raise RuntimeError(
-                    "Required vertices would disappear."
+                shortest = min(
+                    (pts[a[k]] -
+                     pts[a[(k+1) % 4]]).length()
+                    for k in range(4)
                 )
 
-            expected = Counter(
-                canonical([point_keys[v] for v in loop])
-                for loop in planned
-            )
+                tolerance = max(
+                    0.00001, shortest * 0.02
+                )
 
-            before = Counter(
-                canonical([point_keys[v] for v in loop])
-                for loop in polys
-            )
+                if lateral > tolerance:
+                    continue
 
-            new_quads = [
-                [point_keys[v] for v in loop]
-                for loop in pending.values()
-            ]
+                reverse_b = list(reversed(b))
+                options = []
 
-        except Exception as exc:
-            self.warning("Bridge V6: " + str(exc))
-            return
+                for shift in range(4):
 
-        # -----------------------------------------
-        # APPLY THE VALIDATED TOPOLOGY
-        # -----------------------------------------
+                    aligned = (
+                        reverse_b[shift:] +
+                        reverse_b[:shift]
+                    )
 
-        chunk = "ME Bridge V6"
-        changed = False
-        error = None
+                    error = max(
+                        (pts[vb] - pts[va] - delta)
+                        .length()
+                        for va, vb in zip(a, aligned)
+                    )
 
-        cmds.undoInfo(
-            openChunk=True,
-            chunkName=chunk
-        )
+                    options.append((error, aligned))
 
-        try:
+                error, aligned = min(
+                    options, key=lambda x: x[0]
+                )
 
-            remove_faces = [
-                "{}.f[{}]".format(mesh, fid)
-                for fid in sorted(remove)
-            ]
+                if error > tolerance:
+                    continue
 
-            cmds.polyDelFacet(
-                *remove_faces,
-                constructionHistory=True
-            )
+                candidates[fa].append(
+                    (fb, a, aligned)
+                )
 
-            changed = True
+                candidates[fb].append(
+                    (fa, aligned, a)
+                )
 
-            for quad in new_quads:
+        pairs = []
+        used = set()
 
-                fn, pts, current_polys = read_mesh()
+        for fid in ids:
 
-                lookup = {}
+            if fid in used:
+                continue
 
-                for vid, p in enumerate(pts):
+            matches = candidates[fid]
 
-                    k = key(p)
+            if len(matches) != 1:
+                raise RuntimeError(
+                    "Missing or ambiguous face pair."
+                )
 
-                    if k in lookup:
-                        raise RuntimeError(
-                            "Ambiguous vertex position."
-                        )
+            other, a, b = matches[0]
 
-                    lookup[k] = vid
+            if len(candidates[other]) != 1:
+                raise RuntimeError(
+                    "Ambiguous opposite face."
+                )
 
-                vertex_ids = [
-                    lookup[k] for k in quad
+            pairs.append((a, b))
+            used.update((fid, other))
+
+        # -------------------------------------
+        # PLAN NEW TOPOLOGY BEFORE EDITING
+        # -------------------------------------
+
+        remove = set(ids)
+        pending = {}
+
+        for a, b in pairs:
+
+            for i in range(4):
+
+                j = (i + 1) % 4
+
+                quad = [
+                    a[i], a[j], b[j], b[i]
                 ]
 
-                cmds.select(mesh, replace=True)
+                sig = signature(quad)
 
-                cmds.polyAppendVertex(
-                    append=vertex_ids,
-                    texture=1,
-                    constructionHistory=True
+                # Adjacent selected holes share
+                # an internal wall. Cancel it.
+
+                if sig in pending:
+
+                    if not opposite(
+                        pending[sig], quad
+                    ):
+                        raise RuntimeError(
+                            "Conflicting bridge faces."
+                        )
+
+                    del pending[sig]
+
+                else:
+                    pending[sig] = quad
+
+        # Remove matching existing inner walls
+        # instead of creating duplicate surfaces.
+
+        existing = {
+            signature(loop): fid
+            for fid, loop in enumerate(polys)
+            if fid not in remove
+        }
+
+        for sig, quad in list(pending.items()):
+
+            if sig not in existing:
+                continue
+
+            fid = existing[sig]
+
+            if not opposite(polys[fid], quad):
+                raise RuntimeError(
+                    "Existing wall orientation conflict."
                 )
 
-            fn, pts, final_polys = read_mesh()
+            remove.add(fid)
+            del pending[sig]
 
-            validate(final_polys)
+        retained = [
+            loop for fid, loop in enumerate(polys)
+            if fid not in remove
+        ]
 
-            actual = Counter(
-                canonical([key(pts[v]) for v in loop])
-                for loop in final_polys
+        planned = retained + list(pending.values())
+
+        # Validate all planned connections
+        # before modifying the actual mesh.
+
+        validate(planned)
+
+        retained_vertices = {
+            v for loop in retained for v in loop
+        }
+
+        required_vertices = {
+            v for loop in pending.values()
+            for v in loop
+        }
+
+        if not required_vertices.issubset(
+            retained_vertices
+        ):
+            raise RuntimeError(
+                "Required vertices would disappear."
             )
 
-            if actual != expected:
-                raise RuntimeError(
-                    "Result differs from planned topology."
-                )
+        expected = Counter(
+            canonical([point_keys[v] for v in loop])
+            for loop in planned
+        )
+
+        new_quads = [
+            [point_keys[v] for v in loop]
+            for loop in pending.values()
+        ]
+
+        remove_faces = [
+            "{}.f[{}]".format(mesh, fid)
+            for fid in sorted(remove)
+        ]
+
+        cmds.polyDelFacet(
+            *remove_faces,
+            constructionHistory=True
+        )
+
+        for quad in new_quads:
+
+            fn, pts, current_polys = read_mesh()
+
+            lookup = {}
+
+            for vid, p in enumerate(pts):
+
+                k = key(p)
+
+                if k in lookup:
+                    raise RuntimeError(
+                        "Ambiguous vertex position."
+                    )
+
+                lookup[k] = vid
+
+            vertex_ids = [
+                lookup[k] for k in quad
+            ]
 
             cmds.select(mesh, replace=True)
 
-        except Exception as exc:
-            error = exc
-
-        finally:
-            cmds.undoInfo(closeChunk=True)
-
-        if error is not None:
-
-            if changed:
-                try:
-                    if cmds.undoInfo(
-                        q=True, undoName=True
-                    ) == chunk:
-                        cmds.undo()
-
-                    fn, pts, restored = read_mesh()
-
-                    actual = Counter(
-                        canonical(
-                            [key(pts[v]) for v in loop]
-                        )
-                        for loop in restored
-                    )
-
-                    if actual != before:
-                        self.warning(
-                            "Geometry not restored. "
-                            "Undo or reopen saved scene."
-                        )
-                except Exception:
-                    pass
-
-            self.warning(
-                "Bridge V6 failed: " + str(error)
+            cmds.polyAppendVertex(
+                append=vertex_ids,
+                texture=1,
+                constructionHistory=True
             )
-            return
 
-        print("[Bridge V6] Completed pairs:", len(pairs))
-        print("[Bridge V6] Topology validation passed.")
+        fn, pts, final_polys = read_mesh()
 
-        self.info(
-            "Bridge V6: {} pairs completed".format(
-                len(pairs)
-            )
+        validate(final_polys)
+
+        actual = Counter(
+            canonical([key(pts[v]) for v in loop])
+            for loop in final_polys
         )
+
+        if actual != expected:
+            raise RuntimeError(
+                "Result differs from planned topology."
+            )
+
+        cmds.select(mesh, replace=True)
+
+        return len(pairs)
 
 
     # ----------------------------
@@ -967,6 +1651,11 @@ class PrecisionTransformLive:
                 "Select connected polygon edges."
             )
             return
+
+        cmds.undoInfo(
+            openChunk=True,
+            chunkName="ME Edge to Curve"
+        )
 
         try:
 
@@ -1028,6 +1717,9 @@ class PrecisionTransformLive:
             self.warning(
                 "Edge to Curve failed: " + str(exc)
             )
+
+        finally:
+            cmds.undoInfo(closeChunk=True)
 
     # ----------------------------
     # UI
@@ -1115,7 +1807,10 @@ class PrecisionTransformLive:
         new_mesh = None
 
         try:
-            cmds.undoInfo(openChunk=True)
+            cmds.undoInfo(
+                openChunk=True,
+                chunkName="ME Duplicate Face"
+            )
             opened = True
 
             # Duplicate the complete source mesh.
@@ -1124,6 +1819,17 @@ class PrecisionTransformLive:
                 mesh,
                 returnRootsOnly=True
             )[0]
+
+            # Copy only this mesh, not the objects under it.
+            children = cmds.listRelatives(
+                new_mesh,
+                children=True,
+                fullPath=True,
+                type="transform"
+            )
+
+            if children:
+                cmds.delete(children)
 
             # Remove every face not selected.
             unwanted = sorted(
@@ -1200,7 +1906,7 @@ class PrecisionTransformLive:
 
         if error is not None:
             try:
-                cmds.undo()
+                self._rollback_chunk("ME Duplicate Face")
             except Exception:
                 pass
 
@@ -2065,11 +2771,6 @@ class PrecisionTransformLive:
             sl.add(shape)
             dag = sl.getDagPath(0)
 
-            if dag.isInstanced():
-                raise RuntimeError(
-                    "Instanced meshes are not supported."
-                )
-
             return dag, om.MFnMesh(dag)
 
         def uuid(node):
@@ -2077,6 +2778,40 @@ class PrecisionTransformLive:
 
         def resolve(uid):
             return (cmds.ls(uid, long=True) or [None])[0]
+
+        def record_shape(record):
+            """Exact path, also when the shape is instanced."""
+            shape = resolve(record["uuid"])
+
+            if not shape:
+                return None
+
+            sl = om.MSelectionList()
+            sl.add(shape)
+
+            paths = om.MDagPath.getAllPathsTo(
+                sl.getDependNode(0)
+            )
+
+            index = record.get("instance", 0)
+
+            if index >= len(paths):
+                return None
+
+            return paths[index].fullPathName()
+
+        def main_material(assignments):
+            """Most used original material that still exists."""
+            for uid in sorted(
+                assignments,
+                key=lambda k: -len(assignments[k])
+            ):
+                group = resolve(uid)
+
+                if group:
+                    return group
+
+            return "initialShadingGroup"
 
         def topology(fn):
 
@@ -2202,43 +2937,60 @@ class PrecisionTransformLive:
                 )
 
                 restore = []
+                exact = []
+                approximate = 0
+                totals = defaultdict(list)
 
                 # Validate before changing anything.
 
                 for record in snapshot["meshes"]:
 
-                    shape = resolve(record["uuid"])
+                    for uid, ids in record["assignments"].items():
+                        totals[uid].extend(ids)
+
+                    shape = record_shape(record)
 
                     if not shape:
                         continue
 
                     dag, fn = mesh_api(shape)
 
-                    if topology(fn) != record["topology"]:
-                        raise RuntimeError(
-                            "Mesh topology changed. "
-                            "Undo topology edits first."
-                        )
+                    groups = {
+                        uid: resolve(uid)
+                        for uid in record["assignments"]
+                    }
+
+                    if (
+                        topology(fn) != record["topology"]
+                        or not all(groups.values())
+                    ):
+                        # Faces changed while the checker was on:
+                        # their old numbers mean nothing now.
+                        approximate += 1
+
+                        restore.append((
+                            shape,
+                            main_material(record["assignments"]),
+                            range(fn.numPolygons),
+                            fn.numPolygons
+                        ))
+                        continue
+
+                    exact.append(record)
 
                     for group_id, ids in (
                         record["assignments"].items()
                     ):
-
-                        group = resolve(group_id)
-
-                        if not group:
-                            raise RuntimeError(
-                                "Original material group missing."
-                            )
-
                         restore.append((
                             shape,
-                            group,
+                            groups[group_id],
                             ids,
                             fn.numPolygons
                         ))
 
                 def disable():
+
+                    nonlocal approximate
 
                     for shape, group, ids, count in restore:
 
@@ -2260,13 +3012,9 @@ class PrecisionTransformLive:
 
                     # Verify original face assignments.
 
-                    for record in snapshot["meshes"]:
+                    for record in exact:
 
-                        shape = resolve(record["uuid"])
-
-                        if not shape:
-                            continue
-
+                        shape = record_shape(record)
                         dag, fn = mesh_api(shape)
 
                         if get_assignments(
@@ -2279,6 +3027,18 @@ class PrecisionTransformLive:
 
                     # Do not delete a checker that is
                     # still assigned to another object.
+
+                    # Combined or copied meshes are new objects.
+                    others = cmds.sets(sg, q=True)
+
+                    if others:
+                        approximate += 1
+
+                        cmds.sets(
+                            others,
+                            edit=True,
+                            forceElement=main_material(totals)
+                        )
 
                     if cmds.sets(sg, q=True):
                         raise RuntimeError(
@@ -2308,6 +3068,13 @@ class PrecisionTransformLive:
                 print(
                     "[ME Checker] OFF - Materials restored"
                 )
+
+                if approximate:
+                    self.warning(
+                        "Checker OFF: some meshes were edited while "
+                        "the checker was on. They got their most "
+                        "used original material. Check them."
+                    )
 
                 return
 
@@ -2365,6 +3132,7 @@ class PrecisionTransformLive:
 
                 records.append({
                     "uuid": uuid(shape),
+                    "instance": dag.instanceNumber(),
                     "topology": topology(fn),
                     "assignments": get_assignments(
                         dag, fn
@@ -2475,7 +3243,7 @@ class PrecisionTransformLive:
 
                 for record in records:
 
-                    shape = resolve(record["uuid"])
+                    shape = record_shape(record)
 
                     cmds.sets(
                         shape,
@@ -3939,6 +4707,9 @@ class PrecisionTransformLive:
 
                 ("EDGE > CURVE",
                  self.edges_to_curve, creation),
+
+                ("INSTANCE > OBJECT",
+                 self.instance_to_object, creation),
 
                 ("MESH CHECK",
                  self.mesh_check, inspect)
