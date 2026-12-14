@@ -1,5 +1,5 @@
 {
-  "version": "1.0.1",
-  "notes": "Bridge works on many more cases. New INSTANCE > OBJECT button. XYZ, Duplicate Face, Checker Map and Edge > Curve fixes. Faster panel on big selections.",
-  "sha256": "36bcc0bbb6a9a9f662deffe53cf086d056c522569c33fa7d9f93073cd901acf3"
+  "version": "1.0.2",
+  "notes": "MESH CHECK now shows N-gon and triangle counts, and lists n-gon faces in the Script Editor.",
+  "sha256": "f6d9baf85e75c6ee145a6f974fcdc27d3376b3a2d22ab662e9ad0a95adbb7d6f"
 }

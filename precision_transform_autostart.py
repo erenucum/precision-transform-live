@@ -5,7 +5,7 @@
 # ME_UV_DISPLAY_DENSITY_FIX
 
 # Written by the publish tool. Keep the format.
-__version__ = "1.0.1"
+__version__ = "1.0.2"
 UPDATE_REPO = "erenucum/precision-transform-live"
 
 import maya.cmds as cmds
@@ -2313,6 +2313,8 @@ class PrecisionTransformLive:
                 it.next()
 
             zero_faces = 0
+            ngons = []
+            triangles = 0
             signatures = Counter()
 
             it = om.MItMeshPolygon(dag)
@@ -2325,8 +2327,14 @@ class PrecisionTransformLive:
                     zero_faces += 1
 
                 keys = []
+                face_verts = it.getVertices()
 
-                for vid in it.getVertices():
+                if len(face_verts) > 4:
+                    ngons.append(it.index())
+                elif len(face_verts) == 3:
+                    triangles += 1
+
+                for vid in face_verts:
 
                     p = pts[vid]
 
@@ -2354,9 +2362,17 @@ class PrecisionTransformLive:
                 shape, nonManifoldVertices=True
             ) or []
 
+            if ngons:
+                print("{} n-gon faces: {}".format(
+                    shape.split("|")[-1],
+                    ", ".join("f[{}]".format(i) for i in ngons)
+                ))
+
             report.extend([
                 shape.split("|")[-1],
                 "Faces: {}".format(fn.numPolygons),
+                "N-gons (5+ sides): {}".format(len(ngons)),
+                "Triangles: {}".format(triangles),
                 "Open borders: {}".format(border),
                 "Non-manifold edges: {}".format(
                     nonmanifold
