@@ -5,7 +5,7 @@
 # ME_UV_DISPLAY_DENSITY_FIX
 
 # Written by the publish tool. Keep the format.
-__version__ = "1.0.2"
+__version__ = "1.0.3"
 UPDATE_REPO = "erenucum/precision-transform-live"
 
 import maya.cmds as cmds
@@ -4732,6 +4732,52 @@ class PrecisionTransformLive:
             ]
         )
 
+        # SCENE CHECK [=] and AUTO FIX.
+        check_row = cmds.formLayout(
+            height=29,
+            numberOfDivisions=100,
+            parent=model_root
+        )
+
+        check_button = button(
+            check_row, "SCENE CHECK", self.scene_check, inspect
+        )
+
+        list_button = cmds.button(
+            label="\u2261",
+            height=29,
+            backgroundColor=inspect,
+            enableBackground=True,
+            annotation="List of models with problems",
+            command=self.scene_check_list,
+            parent=check_row
+        )
+
+        cmds.formLayout(
+            check_row,
+            edit=True,
+            attachForm=[
+                (check_button, "left", 0),
+                (check_button, "top", 0),
+                (check_button, "bottom", 0),
+                (list_button, "right", 0),
+                (list_button, "top", 0),
+                (list_button, "bottom", 0)
+            ],
+            attachNone=[(list_button, "left")],
+            attachControl=[(check_button, "right", 3, list_button)]
+        )
+
+        cmds.button(list_button, edit=True, width=34)
+        cmds.setParent(model_root)
+
+        button(
+            model_root,
+            "AUTO FIX",
+            self.auto_fix,
+            creation
+        )
+
         # Keep orange BOX at bottom.
 
         button(
@@ -5099,6 +5145,662 @@ class PrecisionTransformLive:
 
 
 
+
+
+# ME_SCENE_CHECK_V1
+# SCENE CHECK, problem list window and AUTO FIX.
+# AUTO FIX first runs on a hidden copy of each model and keeps
+# the change only if the shape did not move.
+
+import maya.api.OpenMaya as _sc_om
+
+# key, label, what AUTO FIX does ("fix" / "manual" / "info"), component
+SC_ISSUES = [
+    ("ngons", "N-gons (5+ sides)", "fix", "f"),
+    ("zero_edges", "Zero length edges", "fix", "e"),
+    ("zero_faces", "Zero area faces", "fix", "f"),
+    ("duplicate", "Duplicate / lamina faces", "fix", "f"),
+    ("nm_vertices", "Non-manifold vertices", "fix", "vtx"),
+    ("flipped", "Flipped normals", "fix", "e"),
+    ("no_material", "Faces without material", "fix", "f"),
+    ("nm_edges", "Non-manifold edges", "manual", "e"),
+    ("overlap", "Overlapping faces", "manual", "f"),
+    ("no_uv", "Faces without UVs", "manual", "f"),
+    ("neg_scale", "Negative scale", "manual", None),
+    ("borders", "Open edges", "info", "e"),
+    ("unmerged", "Unmerged vertices", "info", "vtx"),
+]
+
+SC_KIND = {key: kind for key, _, kind, _ in SC_ISSUES}
+SC_TOL = 1e-5
+_SC_REPORT = []
+_SC_WINDOW = None
+
+
+def _sc_dag(path):
+    sel = _sc_om.MSelectionList()
+    sel.add(path)
+    return sel.getDagPath(0)
+
+
+def _sc_ranges(prefix, ids):
+    ids = sorted(set(ids))
+    out = []
+    i = 0
+
+    while i < len(ids):
+        j = i
+        while j + 1 < len(ids) and ids[j + 1] == ids[j] + 1:
+            j += 1
+        out.append("{}[{}:{}]".format(prefix, ids[i], ids[j]))
+        i = j + 1
+
+    return out
+
+
+def _sc_scan(shape):
+    """All problems of one mesh shape: {key: [ids]}."""
+    dag = _sc_dag(shape)
+    fn = _sc_om.MFnMesh(dag)
+    pts = fn.getPoints(_sc_om.MSpace.kWorld)
+    counts, flat = fn.getVertices()
+    r = {key: [] for key, _, _, _ in SC_ISSUES}
+
+    polys = []
+    at = 0
+    directed = {}
+
+    for n in counts:
+        p = tuple(flat[at:at + n])
+        at += n
+        polys.append(p)
+
+        for i in range(n):
+            side = (p[i], p[(i + 1) % n])
+            directed[side] = directed.get(side, 0) + 1
+
+    r["ngons"] = [i for i, n in enumerate(counts) if n > 4]
+
+    nm_vertices_on_edges = set()
+    border_vertices = set()
+    it = _sc_om.MItMeshEdge(dag)
+
+    while not it.isDone():
+        eid = it.index()
+        a, b = it.vertexId(0), it.vertexId(1)
+        faces = it.numConnectedFaces()
+
+        if faces > 2:
+            r["nm_edges"].append(eid)
+            nm_vertices_on_edges.update((a, b))
+        elif faces == 1:
+            r["borders"].append(eid)
+            border_vertices.update((a, b))
+        elif faces == 2 and (
+            directed.get((a, b), 0) != 1
+            or directed.get((b, a), 0) != 1
+        ):
+            r["flipped"].append(eid)
+
+        if (_sc_om.MVector(pts[a]) - _sc_om.MVector(pts[b])).length() < SC_TOL:
+            r["zero_edges"].append(eid)
+
+        it.next()
+
+    it = _sc_om.MItMeshPolygon(dag)
+    by_ids = {}
+    by_place = {}
+
+    def place(v):
+        p = pts[v]
+        return (round(p.x, 4), round(p.y, 4), round(p.z, 4))
+
+    while not it.isDone():
+        fid = it.index()
+
+        if it.getArea(_sc_om.MSpace.kWorld) < SC_TOL * SC_TOL:
+            r["zero_faces"].append(fid)
+
+        ids = tuple(sorted(polys[fid]))
+
+        if ids in by_ids:
+            r["duplicate"].append(fid)
+        else:
+            by_ids[ids] = fid
+            spot = tuple(sorted(place(v) for v in ids))
+
+            if spot in by_place:
+                r["overlap"].append(fid)
+            else:
+                by_place[spot] = fid
+
+        it.next()
+
+    try:
+        found = cmds.polyInfo(shape, nonManifoldVertices=True) or []
+    except Exception:
+        found = []
+
+    for item in cmds.ls(found, flatten=True) or []:
+        vid = int(item.rsplit("[", 1)[1][:-1])
+        if vid not in nm_vertices_on_edges:
+            r["nm_vertices"].append(vid)
+
+    _, shading = fn.getConnectedShaders(dag.instanceNumber())
+    r["no_material"] = [i for i, s in enumerate(shading) if s < 0]
+
+    if fn.numUVs() == 0:
+        r["no_uv"] = list(range(len(counts)))
+    else:
+        uv_counts, _ = fn.getAssignedUVs()
+        r["no_uv"] = [i for i, n in enumerate(uv_counts) if n == 0]
+
+    if dag.inclusiveMatrix().det3x3() < 0:
+        r["neg_scale"] = [0]
+
+    seen = {}
+    for v in border_vertices:
+        seen.setdefault(place(v), []).append(v)
+    r["unmerged"] = sorted(
+        v for group in seen.values() if len(group) > 1 for v in group
+    )
+
+    return r
+
+
+def _sc_blocked(shape):
+    """Why AUTO FIX must not touch this mesh, or None."""
+    if cmds.referenceQuery(shape, isNodeReferenced=True):
+        return "referenced file"
+
+    history = cmds.listHistory(shape, pruneDagObjects=True) or []
+
+    if cmds.ls(history, type="geometryFilter"):
+        return "has deformers (skin / blend shape)"
+
+    return None
+
+
+def _sc_scan_scene():
+    report = []
+    seen = set()
+
+    for shape in cmds.ls(type="mesh", noIntermediate=True, long=True) or []:
+        uid = cmds.ls(shape, uuid=True)[0]
+
+        if uid in seen:
+            continue
+
+        seen.add(uid)
+        transform = cmds.listRelatives(shape, parent=True, fullPath=True)[0]
+
+        try:
+            issues = _sc_scan(shape)
+        except Exception as exc:
+            print("[Scene Check] skipped", shape, exc)
+            continue
+
+        issues = {k: v for k, v in issues.items() if v}
+
+        if any(SC_KIND[k] != "info" for k in issues):
+            report.append({
+                "transform": transform,
+                "shape": shape,
+                "issues": issues,
+                "blocked": _sc_blocked(shape)
+            })
+
+    return report
+
+
+def _sc_components(entry, key):
+    comp = dict((k, c) for k, _, _, c in SC_ISSUES)[key]
+
+    if not comp:
+        return [entry["transform"]]
+
+    return _sc_ranges(
+        "{}.{}".format(entry["transform"], comp),
+        entry["issues"][key]
+    )
+
+
+def _sc_fixable(entry):
+    return not entry["blocked"] and any(
+        SC_KIND[k] == "fix" for k in entry["issues"]
+    )
+
+
+def _sc_shape_of(transform):
+    return (cmds.listRelatives(
+        transform, shapes=True, noIntermediate=True,
+        fullPath=True, type="mesh"
+    ) or [None])[0]
+
+
+def _sc_apply_fixes(transform):
+    """Fixes in a fixed order. Same result on a copy and the original."""
+    def scan():
+        return _sc_scan(_sc_shape_of(transform))
+
+    r = scan()
+
+    if r["no_material"]:
+        cmds.sets(
+            _sc_ranges(transform + ".f", r["no_material"]),
+            edit=True, forceElement="initialShadingGroup"
+        )
+
+    if r["zero_edges"]:
+        verts = cmds.polyListComponentConversion(
+            _sc_ranges(transform + ".e", r["zero_edges"]), toVertex=True
+        )
+        cmds.polyMergeVertex(verts, distance=SC_TOL * 10,
+                             constructionHistory=True)
+        r = scan()
+
+    if r["zero_faces"]:
+        # Faces whose corners all sit on one spot.
+        verts = cmds.polyListComponentConversion(
+            _sc_ranges(transform + ".f", r["zero_faces"]), toVertex=True
+        )
+        cmds.polyMergeVertex(verts, distance=SC_TOL * 10,
+                             constructionHistory=True)
+        r = scan()
+
+    if r["duplicate"]:
+        cmds.polyDelFacet(_sc_ranges(transform + ".f", r["duplicate"]),
+                          constructionHistory=True)
+        r = scan()
+
+    if r["flipped"]:
+        cmds.polyNormal(transform, normalMode=2, userNormalMode=0,
+                        constructionHistory=True)
+        r = scan()
+
+    for vid in sorted(r["nm_vertices"], reverse=True):
+        # Split the bow-tie, then sew each fan back together.
+        # Only edges at this one spot are sewn.
+        spot = cmds.pointPosition("{}.vtx[{}]".format(transform, vid))
+        cmds.polySplitVertex("{}.vtx[{}]".format(transform, vid),
+                             constructionHistory=True)
+        pts = _sc_om.MFnMesh(
+            _sc_dag(_sc_shape_of(transform))
+        ).getPoints(_sc_om.MSpace.kWorld)
+        here = [
+            i for i, p in enumerate(pts)
+            if (_sc_om.MVector(p) - _sc_om.MVector(*spot)).length() < SC_TOL
+        ]
+        edges = cmds.polyListComponentConversion(
+            _sc_ranges(transform + ".vtx", here), toEdge=True
+        ) or []
+        border = cmds.polyListComponentConversion(
+            edges, toEdge=True, border=True
+        ) or []
+        if border:
+            cmds.polySewEdge(border, tolerance=SC_TOL,
+                             texture=True, constructionHistory=True)
+    if r["nm_vertices"]:
+        r = scan()
+
+    if r["ngons"]:
+        before = _sc_om.MFnMesh(_sc_dag(_sc_shape_of(transform))).numPolygons
+        cmds.polyTriangulate(_sc_ranges(transform + ".f", r["ngons"]),
+                             constructionHistory=True)
+        after = _sc_om.MFnMesh(_sc_dag(_sc_shape_of(transform))).numPolygons
+        new = r["ngons"] + list(range(before, after))
+        cmds.polyQuad(_sc_ranges(transform + ".f", new), angle=30,
+                      keepGroupBorder=True, keepTextureBorders=True,
+                      keepHardEdges=True, worldSpace=True,
+                      constructionHistory=True)
+
+
+def _sc_fingerprint(transform):
+    """What must not change: points, surface, open edges."""
+    shape = _sc_shape_of(transform)
+    dag = _sc_dag(shape)
+    fn = _sc_om.MFnMesh(dag)
+    pts = fn.getPoints(_sc_om.MSpace.kWorld)
+    spots = {(round(p.x, 3), round(p.y, 3), round(p.z, 3)) for p in pts}
+
+    area = 0.0
+    seen = set()
+    it = _sc_om.MItMeshPolygon(dag)
+    while not it.isDone():
+        key = tuple(sorted(
+            (round(pts[v].x, 4), round(pts[v].y, 4), round(pts[v].z, 4))
+            for v in it.getVertices()
+        ))
+        if key not in seen:
+            seen.add(key)
+            area += it.getArea(_sc_om.MSpace.kWorld)
+        it.next()
+
+    r = _sc_scan(shape)
+    return spots, area, len(r["borders"]), len(r["nm_edges"])
+
+
+def _sc_same_shape(before, after):
+    spots_b, area_b, border_b, nm_b = before
+    spots_a, area_a, border_a, nm_a = after
+    return (
+        spots_a <= spots_b
+        and abs(area_a - area_b) <= max(1e-6, area_b * 0.005)
+        and border_a <= border_b
+        and nm_a <= nm_b
+    )
+
+
+def _sc_fix_entry(entry):
+    """True if fixed. Tries a hidden copy first."""
+    transform = entry["transform"]
+    before = _sc_fingerprint(transform)
+
+    copy = cmds.duplicate(transform, returnRootsOnly=True)[0]
+    copy = cmds.ls(copy, long=True)[0]
+
+    try:
+        for child in cmds.listRelatives(
+            copy, children=True, fullPath=True, type="transform"
+        ) or []:
+            cmds.delete(child)
+
+        _sc_apply_fixes(copy)
+        safe = _sc_same_shape(before, _sc_fingerprint(copy))
+    except Exception as exc:
+        print("[Auto Fix]", transform, exc)
+        safe = False
+    finally:
+        cmds.delete(copy)
+
+    if not safe:
+        return False
+
+    _sc_apply_fixes(transform)
+
+    if not _sc_same_shape(before, _sc_fingerprint(transform)):
+        raise RuntimeError(transform + " changed shape.")
+
+    return True
+
+
+def _sc_fix(entries):
+    """Fix many models as ONE undo step. Returns (fixed, skipped)."""
+    import uuid
+
+    chunk = "ME Auto Fix " + uuid.uuid4().hex[:8]
+    fixed, skipped = [], []
+    error = None
+    selection = cmds.ls(selection=True, long=True) or []
+
+    cmds.undoInfo(openChunk=True, chunkName=chunk)
+
+    try:
+        for entry in entries:
+            if not _sc_fixable(entry) or not cmds.objExists(entry["transform"]):
+                skipped.append(entry)
+            elif _sc_fix_entry(entry):
+                fixed.append(entry)
+            else:
+                skipped.append(entry)
+
+        cmds.select([x for x in selection if cmds.objExists(x)],
+                    replace=True)
+
+    except Exception as exc:
+        error = exc
+
+    finally:
+        cmds.undoInfo(closeChunk=True)
+
+    if error is not None:
+        if cmds.undoInfo(query=True, undoName=True) == chunk:
+            cmds.undo()
+        raise error
+
+    return fixed, skipped
+
+
+def _sc_summary(report):
+    fix = sum(1 for e in report if _sc_fixable(e))
+    return "{} model(s) with problems, {} can be fixed with AUTO FIX".format(
+        len(report), fix)
+
+
+class _SceneCheckWindow(QtWidgets.QDialog):
+
+    def __init__(self):
+        parent = None
+        try:
+            parent = wrapInstance(
+                int(omui.MQtUtil.mainWindow()), QtWidgets.QWidget)
+        except Exception:
+            pass
+
+        super(_SceneCheckWindow, self).__init__(parent)
+        self.setObjectName("MESceneCheckWindow")
+        self.setWindowTitle("Scene Check")
+        self.setWindowFlags(self.windowFlags() | QtCore.Qt.WindowType.Tool)
+        self.resize(430, 520)
+
+        layout = QtWidgets.QVBoxLayout(self)
+        self.status = QtWidgets.QLabel()
+        self.status.setWordWrap(True)
+        layout.addWidget(self.status)
+
+        self.tree = QtWidgets.QTreeWidget()
+        self.tree.setHeaderLabels(["Model / problem", "Count"])
+        self.tree.setSelectionMode(
+            QtWidgets.QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.tree.header().setStretchLastSection(False)
+        self.tree.header().setSectionResizeMode(
+            0, QtWidgets.QHeaderView.ResizeMode.Stretch)
+        self.tree.itemSelectionChanged.connect(self.select_in_maya)
+        self.tree.itemDoubleClicked.connect(self.frame)
+        layout.addWidget(self.tree)
+
+        hint = QtWidgets.QLabel(
+            "Click a model to select it, click a problem to select "
+            "its faces / edges. Double click to frame.\n"
+            "Green = AUTO FIX can repair.  Orange = fix by hand.")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: #9a9a9a;")
+        layout.addWidget(hint)
+
+        row = QtWidgets.QHBoxLayout()
+        for label, slot in (("Recheck", self.recheck),
+                            ("Fix Selected", self.fix_selected),
+                            ("Fix All", self.fix_all)):
+            button = QtWidgets.QPushButton(label)
+            button.clicked.connect(slot)
+            row.addWidget(button)
+        layout.addLayout(row)
+
+    def fill(self, report):
+        self.tree.clear()
+
+        for entry in report:
+            name = entry["transform"].rsplit("|", 1)[-1]
+            top = QtWidgets.QTreeWidgetItem([name, ""])
+            top.setData(0, QtCore.Qt.ItemDataRole.UserRole, (entry, None))
+            top.setToolTip(0, entry["transform"])
+
+            if entry["blocked"]:
+                top.setText(1, "locked")
+                top.setToolTip(1, "AUTO FIX skips it: " + entry["blocked"])
+
+            for key, label, kind, _ in SC_ISSUES:
+                if key not in entry["issues"]:
+                    continue
+                count = len(entry["issues"][key]) if key != "neg_scale" else ""
+                child = QtWidgets.QTreeWidgetItem([label, str(count)])
+                child.setData(0, QtCore.Qt.ItemDataRole.UserRole, (entry, key))
+                color = {"fix": "#7ccf8a", "manual": "#e0a05a"}.get(
+                    kind, "#9a9a9a")
+                if entry["blocked"] and kind == "fix":
+                    color = "#e0a05a"
+                child.setForeground(0, QtGui.QBrush(QtGui.QColor(color)))
+                top.addChild(child)
+
+            self.tree.addTopLevelItem(top)
+
+        self.tree.expandAll()
+        self.status.setText(_sc_summary(report) if report
+                            else "No problems found in the scene.")
+
+    def picked(self):
+        return [i.data(0, QtCore.Qt.ItemDataRole.UserRole)
+                for i in self.tree.selectedItems()]
+
+    def select_in_maya(self):
+        items = []
+        for entry, key in self.picked():
+            if not cmds.objExists(entry["transform"]):
+                continue
+            items += ([entry["transform"]] if key is None
+                      else _sc_components(entry, key))
+        try:
+            cmds.select(items, replace=True)
+            if any("." in x for x in items):
+                cmds.hilite([x.split(".")[0] for x in items])
+        except Exception:
+            self.status.setText("The scene changed. Press Recheck.")
+
+    def frame(self, *args):
+        try:
+            cmds.viewFit()
+        except Exception:
+            pass
+
+    def recheck(self):
+        global _SC_REPORT
+        _SC_REPORT = _sc_scan_scene()
+        self.fill(_SC_REPORT)
+
+    def run_fix(self, entries):
+        try:
+            fixed, skipped = _sc_fix(entries)
+        except Exception as exc:
+            self.status.setText("AUTO FIX stopped, nothing changed: {}".format(exc))
+            return
+        self.recheck()
+        self.status.setText(
+            "Fixed {} model(s). Undo: Ctrl+Z. {}".format(
+                len(fixed), _sc_summary(_SC_REPORT)))
+
+    def fix_selected(self):
+        seen = []
+        for entry, _ in self.picked():
+            if entry not in seen:
+                seen.append(entry)
+        if not seen:
+            self.status.setText("Select models in the list first.")
+            return
+        self.run_fix(seen)
+
+    def fix_all(self):
+        self.run_fix(list(_SC_REPORT))
+
+
+def _sc_open_window(report):
+    global _SC_WINDOW
+
+    if _SC_WINDOW is None:
+        _SC_WINDOW = _SceneCheckWindow()
+
+    _SC_WINDOW.fill(report)
+    _SC_WINDOW.show()
+    _SC_WINDOW.raise_()
+    return _SC_WINDOW
+
+
+def _sc_button_check(self, *args):
+    global _SC_REPORT
+
+    cmds.waitCursor(state=True)
+    try:
+        _SC_REPORT = _sc_scan_scene()
+    finally:
+        cmds.waitCursor(state=False)
+
+    for entry in _SC_REPORT:
+        print("[Scene Check]", entry["transform"], ", ".join(
+            "{} {}".format(label, len(entry["issues"][key]))
+            for key, label, _, _ in SC_ISSUES if key in entry["issues"]))
+
+    if _SC_WINDOW is not None and _SC_WINDOW.isVisible():
+        _SC_WINDOW.fill(_SC_REPORT)
+
+    if _SC_REPORT:
+        self.warning(_sc_summary(_SC_REPORT) + ". Press the list button.")
+    else:
+        self.info("Scene Check: no problems found")
+
+
+def _sc_button_list(self, *args):
+    global _SC_REPORT
+    # Always fresh: the scene may have changed since the last check.
+    cmds.waitCursor(state=True)
+    try:
+        _SC_REPORT = _sc_scan_scene()
+    finally:
+        cmds.waitCursor(state=False)
+    _sc_open_window(_SC_REPORT)
+
+
+def _sc_button_fix(self, *args):
+    global _SC_REPORT
+
+    _SC_REPORT = _sc_scan_scene()
+    fixable = [e for e in _SC_REPORT if _sc_fixable(e)]
+
+    if not fixable:
+        self.info("AUTO FIX: nothing to fix automatically")
+        return
+
+    if cmds.confirmDialog(
+        title="AUTO FIX",
+        message=(
+            "Repair {} model(s)?\n\n"
+            "Each model is tested on a hidden copy first. If its "
+            "shape would change, it is left as it is.\n"
+            "Undo: Ctrl+Z."
+        ).format(len(fixable)),
+        button=["Fix", "Cancel"],
+        defaultButton="Fix",
+        cancelButton="Cancel",
+        dismissString="Cancel"
+    ) != "Fix":
+        return
+
+    cmds.waitCursor(state=True)
+    try:
+        fixed, skipped = _sc_fix(fixable)
+    except Exception as exc:
+        self.warning("AUTO FIX stopped, nothing changed: " + str(exc))
+        return
+    finally:
+        cmds.waitCursor(state=False)
+
+    _SC_REPORT = _sc_scan_scene()
+
+    if _SC_WINDOW is not None and _SC_WINDOW.isVisible():
+        _SC_WINDOW.fill(_SC_REPORT)
+
+    message = "AUTO FIX: {} model(s) repaired".format(len(fixed))
+    left = [e for e in skipped if e in fixable]
+    if left:
+        message += ", {} left as they were (shape would change)".format(len(left))
+    if _SC_REPORT:
+        message += ". Still to check by hand: {}. See the list.".format(
+            len(_SC_REPORT))
+    self.info(message)
+    print("[Auto Fix]", message)
+
+
+PrecisionTransformLive.scene_check = _sc_button_check
+PrecisionTransformLive.scene_check_list = _sc_button_list
+PrecisionTransformLive.auto_fix = _sc_button_fix
 
 _INSTANCE = None
 
