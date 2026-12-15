@@ -5,7 +5,7 @@
 # ME_UV_DISPLAY_DENSITY_FIX
 
 # Written by the publish tool. Keep the format.
-__version__ = "1.0.3"
+__version__ = "1.0.4"
 UPDATE_REPO = "erenucum/precision-transform-live"
 
 import maya.cmds as cmds
@@ -5148,9 +5148,12 @@ class PrecisionTransformLive:
 
 
 # ME_SCENE_CHECK_V1
+# ME_SCENE_CHECK_V2
 # SCENE CHECK, problem list window and AUTO FIX.
 # AUTO FIX first runs on a hidden copy of each model and keeps
 # the change only if the shape did not move.
+# v1.0.4: the list keeps its place on Recheck, one row per model,
+# filter + search, F frame, I isolate, right click menu, ignore.
 
 import maya.api.OpenMaya as _sc_om
 
@@ -5172,9 +5175,66 @@ SC_ISSUES = [
 ]
 
 SC_KIND = {key: kind for key, _, kind, _ in SC_ISSUES}
+SC_LABEL = {key: label for key, label, _, _ in SC_ISSUES}
+SC_SHORT = {
+    "ngons": "n-gon", "zero_edges": "zero edge", "zero_faces": "zero face",
+    "duplicate": "lamina", "nm_vertices": "bow-tie vtx",
+    "flipped": "flipped", "no_material": "no material",
+    "nm_edges": "non-manifold edge", "overlap": "overlap",
+    "no_uv": "no UV", "neg_scale": "negative scale",
+    "borders": "open edge", "unmerged": "unmerged vtx",
+}
+# How to fix it by hand (tooltip on orange problems).
+SC_HELP = {
+    "nm_edges": "More than two faces share these edges.\n"
+                "Delete the extra face(s), or split the shell:\n"
+                "Mesh > Cleanup (Nonmanifold geometry) shows them too.",
+    "overlap": "Two faces lie on top of each other.\n"
+               "Delete one of them, or Mesh > Cleanup (Lamina faces).",
+    "no_uv": "These faces have no UVs.\n"
+             "UV > Automatic or UV > Planar, then lay them out.",
+    "neg_scale": "The model is mirrored (negative scale).\n"
+                 "Modify > Freeze Transformations,\n"
+                 "then Mesh Display > Reverse if it looks inside out.",
+    "borders": "Open edges (holes). Mesh > Fill Hole if it should be closed.",
+    "unmerged": "Vertices on the same spot. Edit Mesh > Merge.",
+}
 SC_TOL = 1e-5
+SC_IGNORE_KEY = "ME_SceneCheckIgnore"
 _SC_REPORT = []
 _SC_WINDOW = None
+
+
+def _sc_ignore_load():
+    """{transform uuid: set of keys, "*" = whole model}. Saved in the scene."""
+    out = {}
+    try:
+        value = cmds.fileInfo(SC_IGNORE_KEY, query=True)
+    except Exception:
+        value = None
+    for part in ((value or [""])[0] or "").split(";"):
+        if ":" in part:
+            uid, keys = part.split(":", 1)
+            out[uid] = set(k for k in keys.split(",") if k)
+    return {k: v for k, v in out.items() if v}
+
+
+def _sc_ignore_save(data):
+    text = ";".join("{}:{}".format(uid, ",".join(sorted(keys)))
+                    for uid, keys in sorted(data.items()) if keys)
+    if text:
+        cmds.fileInfo(SC_IGNORE_KEY, text)
+    else:
+        cmds.fileInfo(remove=SC_IGNORE_KEY)
+
+
+def _sc_ignore_set(uid, key, on):
+    data = _sc_ignore_load()
+    keys = data.setdefault(uid, set())
+    (keys.add if on else keys.discard)(key or "*")
+    if key is None and not on:
+        keys.clear()
+    _sc_ignore_save(data)
 
 
 def _sc_dag(path):
@@ -5321,9 +5381,46 @@ def _sc_blocked(shape):
     return None
 
 
-def _sc_scan_scene():
+def _sc_entry(shape, ignore, with_ignored=False):
+    """One report entry for a mesh shape, or None if nothing to show.
+    entry["issues"] holds only the problems that are not ignored."""
+    transform = cmds.listRelatives(shape, parent=True, fullPath=True)[0]
+
+    try:
+        found = _sc_scan(shape)
+    except Exception as exc:
+        print("[Scene Check] skipped", shape, exc)
+        return None
+
+    found = {k: v for k, v in found.items() if v}
+    uid = cmds.ls(transform, uuid=True)[0]
+    skip = ignore.get(uid, set())
+    whole = "*" in skip
+    issues = {k: v for k, v in found.items() if k not in skip}
+    ignored = {k: v for k, v in found.items()
+               if k in skip and SC_KIND[k] != "info"}
+
+    active = not whole and any(SC_KIND[k] != "info" for k in issues)
+    if not active and not (with_ignored and (whole or ignored)
+                           and any(SC_KIND[k] != "info" for k in found)):
+        return None
+
+    return {
+        "uid": uid,
+        "transform": transform,
+        "shape": shape,
+        "issues": issues,
+        "ignored": ignored,
+        "ignored_all": whole,
+        "skip": sorted(skip),
+        "blocked": _sc_blocked(shape),
+    }
+
+
+def _sc_scan_scene(with_ignored=False):
     report = []
     seen = set()
+    ignore = _sc_ignore_load()
 
     for shape in cmds.ls(type="mesh", noIntermediate=True, long=True) or []:
         uid = cmds.ls(shape, uuid=True)[0]
@@ -5332,43 +5429,46 @@ def _sc_scan_scene():
             continue
 
         seen.add(uid)
-        transform = cmds.listRelatives(shape, parent=True, fullPath=True)[0]
-
-        try:
-            issues = _sc_scan(shape)
-        except Exception as exc:
-            print("[Scene Check] skipped", shape, exc)
-            continue
-
-        issues = {k: v for k, v in issues.items() if v}
-
-        if any(SC_KIND[k] != "info" for k in issues):
-            report.append({
-                "transform": transform,
-                "shape": shape,
-                "issues": issues,
-                "blocked": _sc_blocked(shape)
-            })
+        entry = _sc_entry(shape, ignore, with_ignored)
+        if entry is not None:
+            report.append(entry)
 
     return report
 
 
+def _sc_scan_one(transform, with_ignored=False):
+    shape = _sc_shape_of(transform) if cmds.objExists(transform) else None
+    if not shape:
+        return None
+    return _sc_entry(shape, _sc_ignore_load(), with_ignored)
+
+
+def _sc_status(entry):
+    """auto / manual / locked / ignored: what the list shows for a model."""
+    if entry.get("ignored_all"):
+        return "ignored"
+    if entry["blocked"]:
+        return "locked"
+    if _sc_fixable(entry):
+        return "auto"
+    if any(SC_KIND[k] == "manual" for k in entry["issues"]):
+        return "manual"
+    return "ignored"
+
+
 def _sc_components(entry, key):
     comp = dict((k, c) for k, _, _, c in SC_ISSUES)[key]
+    ids = entry["issues"].get(key) or entry.get("ignored", {}).get(key) or []
 
-    if not comp:
+    if not comp or not ids:
         return [entry["transform"]]
 
-    return _sc_ranges(
-        "{}.{}".format(entry["transform"], comp),
-        entry["issues"][key]
-    )
+    return _sc_ranges("{}.{}".format(entry["transform"], comp), ids)
 
 
 def _sc_fixable(entry):
-    return not entry["blocked"] and any(
-        SC_KIND[k] == "fix" for k in entry["issues"]
-    )
+    return (not entry["blocked"] and not entry.get("ignored_all")
+            and any(SC_KIND[k] == "fix" for k in entry["issues"]))
 
 
 def _sc_shape_of(transform):
@@ -5378,10 +5478,15 @@ def _sc_shape_of(transform):
     ) or [None])[0]
 
 
-def _sc_apply_fixes(transform):
-    """Fixes in a fixed order. Same result on a copy and the original."""
+def _sc_apply_fixes(transform, skip=()):
+    """Fixes in a fixed order. Same result on a copy and the original.
+    Problems in skip (ignored by the user) are left alone."""
     def scan():
-        return _sc_scan(_sc_shape_of(transform))
+        found = _sc_scan(_sc_shape_of(transform))
+        for key in skip:
+            if key in found:
+                found[key] = []
+        return found
 
     r = scan()
 
@@ -5505,7 +5610,7 @@ def _sc_fix_entry(entry):
         ) or []:
             cmds.delete(child)
 
-        _sc_apply_fixes(copy)
+        _sc_apply_fixes(copy, entry.get("skip", ()))
         safe = _sc_same_shape(before, _sc_fingerprint(copy))
     except Exception as exc:
         print("[Auto Fix]", transform, exc)
@@ -5516,7 +5621,7 @@ def _sc_fix_entry(entry):
     if not safe:
         return False
 
-    _sc_apply_fixes(transform)
+    _sc_apply_fixes(transform, entry.get("skip", ()))
 
     if not _sc_same_shape(before, _sc_fingerprint(transform)):
         raise RuntimeError(transform + " changed shape.")
@@ -5567,6 +5672,104 @@ def _sc_summary(report):
         len(report), fix)
 
 
+_SC_COLOR = {
+    "auto": "#7ccf8a",
+    "manual": "#e0a05a",
+    "locked": "#d9776f",
+    "ignored": "#7d7d7d",
+}
+_SC_STATUS_TEXT = {
+    "auto": "Auto fix",
+    "manual": "By hand",
+    "locked": "Locked",
+    "ignored": "Ignored",
+}
+_SC_ORDER = {"auto": 0, "manual": 1, "locked": 2, "ignored": 3}
+_SC_ROLE = QtCore.Qt.ItemDataRole.UserRole
+_SC_GEOMETRY = "ME_SceneCheckGeometry"
+
+
+def _sc_view_panel():
+    """The 3D view to frame / isolate in: the focused one, else the first."""
+    try:
+        panel = cmds.getPanel(withFocus=True)
+        if panel and cmds.getPanel(typeOf=panel) == "modelPanel":
+            return panel
+        for panel in cmds.getPanel(visiblePanels=True) or []:
+            if cmds.getPanel(typeOf=panel) == "modelPanel":
+                return panel
+    except Exception:
+        pass
+    return None
+
+
+def _sc_frame():
+    """Like F in the viewport: fit the selection."""
+    panel = _sc_view_panel()
+    if panel:
+        camera = cmds.modelPanel(panel, query=True, camera=True)
+        cmds.viewFit(camera, animate=True)
+    else:
+        cmds.viewFit("persp")
+
+
+def _sc_isolate(transforms):
+    """Isolate these models in the 3D view, or turn isolate off.
+    Returns True (on), False (off) or None (no 3D view)."""
+    panel = _sc_view_panel()
+    if not panel:
+        return None
+
+    if cmds.isolateSelect(panel, query=True, state=True):
+        mel.eval('enableIsolateSelect "{}" 0;'.format(panel))
+        return False
+
+    keep = cmds.ls(selection=True, long=True) or []
+    cmds.select(transforms, replace=True)
+    mel.eval('enableIsolateSelect "{}" 1;'.format(panel))
+    cmds.select([x for x in keep if cmds.objExists(x.split(".")[0])],
+                replace=True)
+    return True
+
+
+def _sc_exec_menu(menu, where):
+    run = getattr(menu, "exec", None) or getattr(menu, "exec_")
+    return run(where)
+
+
+class _SceneCheckTree(QtWidgets.QTreeWidget):
+    """F = frame, I = isolate. Other keys work as usual (arrows)."""
+
+    KEYS = (QtCore.Qt.Key.Key_F, QtCore.Qt.Key.Key_I)
+
+    def __init__(self, owner):
+        super(_SceneCheckTree, self).__init__()
+        self.owner = owner
+
+    def _ours(self, event):
+        return (event.key() in self.KEYS
+                and not (event.modifiers()
+                         & ~QtCore.Qt.KeyboardModifier.KeypadModifier))
+
+    def event(self, event):
+        # Take F and I before Maya's hotkeys see them.
+        if (event.type() == QtCore.QEvent.Type.ShortcutOverride
+                and self._ours(event)):
+            event.accept()
+            return True
+        return super(_SceneCheckTree, self).event(event)
+
+    def keyPressEvent(self, event):
+        if self._ours(event):
+            if event.key() == QtCore.Qt.Key.Key_F:
+                self.owner.frame()
+            else:
+                self.owner.isolate()
+            event.accept()
+            return
+        super(_SceneCheckTree, self).keyPressEvent(event)
+
+
 class _SceneCheckWindow(QtWidgets.QDialog):
 
     def __init__(self):
@@ -5581,28 +5784,62 @@ class _SceneCheckWindow(QtWidgets.QDialog):
         self.setObjectName("MESceneCheckWindow")
         self.setWindowTitle("Scene Check")
         self.setWindowFlags(self.windowFlags() | QtCore.Qt.WindowType.Tool)
-        self.resize(430, 520)
+        self.resize(560, 560)
+        self.entries = {}
+        self._busy = False
 
         layout = QtWidgets.QVBoxLayout(self)
         self.status = QtWidgets.QLabel()
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
 
-        self.tree = QtWidgets.QTreeWidget()
-        self.tree.setHeaderLabels(["Model / problem", "Count"])
+        # Search + filter
+        bar = QtWidgets.QHBoxLayout()
+        self.search = QtWidgets.QLineEdit()
+        self.search.setPlaceholderText("Search model name...")
+        self.search.setClearButtonEnabled(True)
+        self.search.textChanged.connect(self.apply_filter)
+        bar.addWidget(self.search, 1)
+
+        self.filter = QtWidgets.QComboBox()
+        for key in ("all", "auto", "manual", "locked"):
+            self.filter.addItem(key, key)
+        self.filter.currentIndexChanged.connect(self.apply_filter)
+        bar.addWidget(self.filter)
+
+        self.show_ignored = QtWidgets.QCheckBox("Show ignored")
+        self.show_ignored.toggled.connect(self.recheck)
+        bar.addWidget(self.show_ignored)
+        layout.addLayout(bar)
+
+        self.tree = _SceneCheckTree(self)
+        self.tree.setHeaderLabels(["Model", "Problems", "Status"])
+        self.tree.setRootIsDecorated(True)
+        self.tree.setUniformRowHeights(True)
+        self.tree.setAlternatingRowColors(True)
         self.tree.setSelectionMode(
             QtWidgets.QAbstractItemView.SelectionMode.ExtendedSelection)
-        self.tree.header().setStretchLastSection(False)
-        self.tree.header().setSectionResizeMode(
-            0, QtWidgets.QHeaderView.ResizeMode.Stretch)
+        header = self.tree.header()
+        header.setStretchLastSection(False)
+        header.setSectionResizeMode(
+            0, QtWidgets.QHeaderView.ResizeMode.Interactive)
+        header.setSectionResizeMode(
+            1, QtWidgets.QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(
+            2, QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
+        self.tree.setColumnWidth(0, 170)
         self.tree.itemSelectionChanged.connect(self.select_in_maya)
         self.tree.itemDoubleClicked.connect(self.frame)
+        self.tree.setContextMenuPolicy(
+            QtCore.Qt.ContextMenuPolicy.CustomContextMenu)
+        self.tree.customContextMenuRequested.connect(self.show_menu)
         layout.addWidget(self.tree)
 
         hint = QtWidgets.QLabel(
-            "Click a model to select it, click a problem to select "
-            "its faces / edges. Double click to frame.\n"
-            "Green = AUTO FIX can repair.  Orange = fix by hand.")
+            "Up / Down: next model    F: frame    I: isolate on / off    "
+            "Right click: more\n"
+            "Open a model (arrow) to see its problems; click a problem "
+            "to select its faces / edges.")
         hint.setWordWrap(True)
         hint.setStyleSheet("color: #9a9a9a;")
         layout.addWidget(hint)
@@ -5616,43 +5853,211 @@ class _SceneCheckWindow(QtWidgets.QDialog):
             row.addWidget(button)
         layout.addLayout(row)
 
+        self.restore_geometry()
+
+    # ---------------------------------------------------------- place
+    def restore_geometry(self):
+        try:
+            if not cmds.optionVar(exists=_SC_GEOMETRY):
+                return
+            x, y, w, h = [int(v) for v in
+                          cmds.optionVar(query=_SC_GEOMETRY).split(",")]
+            center = QtCore.QPoint(x + w // 2, y + h // 2)
+            if QtGui.QGuiApplication.screenAt(center) is None:
+                self.resize(w, h)
+                return
+            self.setGeometry(x, y, w, h)
+        except Exception:
+            pass
+
+    def save_geometry(self):
+        try:
+            g = self.geometry()
+            cmds.optionVar(stringValue=(
+                _SC_GEOMETRY,
+                "{},{},{},{}".format(g.x(), g.y(), g.width(), g.height())))
+        except Exception:
+            pass
+
+    def hideEvent(self, event):
+        self.save_geometry()
+        super(_SceneCheckWindow, self).hideEvent(event)
+
+    # ---------------------------------------------------------- list
+    @staticmethod
+    def key_of(item):
+        return item.data(0, _SC_ROLE) if item is not None else None
+
+    def save_state(self):
+        tree = self.tree
+        current = tree.currentItem()
+        top = current
+        while top is not None and top.parent() is not None:
+            top = top.parent()
+        return {
+            "selected": [self.key_of(i) for i in tree.selectedItems()],
+            "current": self.key_of(current),
+            "row": tree.indexOfTopLevelItem(top) if top is not None else -1,
+            "open": set(
+                self.key_of(tree.topLevelItem(i))[0]
+                for i in range(tree.topLevelItemCount())
+                if tree.topLevelItem(i).isExpanded()),
+            "scroll": tree.verticalScrollBar().value(),
+        }
+
+    def restore_state(self, state):
+        tree = self.tree
+        items = {}
+        for i in range(tree.topLevelItemCount()):
+            top = tree.topLevelItem(i)
+            items[self.key_of(top)] = top
+            for j in range(top.childCount()):
+                items[self.key_of(top.child(j))] = top.child(j)
+            if self.key_of(top)[0] in state["open"]:
+                top.setExpanded(True)
+
+        current = items.get(state["current"])
+        if current is None and state["row"] >= 0 and tree.topLevelItemCount():
+            # The model was fixed: stay at the same row.
+            current = tree.topLevelItem(
+                min(state["row"], tree.topLevelItemCount() - 1))
+        if current is not None:
+            tree.setCurrentItem(current, 0,
+                                QtCore.QItemSelectionModel.SelectionFlag.NoUpdate)
+        for key in state["selected"]:
+            if key in items:
+                items[key].setSelected(True)
+
+        bar = tree.verticalScrollBar()
+        tree.updateGeometries()
+        bar.setValue(state["scroll"])
+        QtCore.QTimer.singleShot(0, lambda: bar.setValue(state["scroll"]))
+
     def fill(self, report):
-        self.tree.clear()
+        state = self.save_state()
+        self._busy = True
+        self.tree.setUpdatesEnabled(False)
 
-        for entry in report:
-            name = entry["transform"].rsplit("|", 1)[-1]
-            top = QtWidgets.QTreeWidgetItem([name, ""])
-            top.setData(0, QtCore.Qt.ItemDataRole.UserRole, (entry, None))
-            top.setToolTip(0, entry["transform"])
+        try:
+            self.tree.clear()
+            self.entries = dict((e["uid"], e) for e in report)
+            counts = {"auto": 0, "manual": 0, "locked": 0, "ignored": 0}
 
-            if entry["blocked"]:
-                top.setText(1, "locked")
-                top.setToolTip(1, "AUTO FIX skips it: " + entry["blocked"])
+            def order(entry):
+                return (_SC_ORDER[_sc_status(entry)],
+                        entry["transform"].rsplit("|", 1)[-1].lower())
 
-            for key, label, kind, _ in SC_ISSUES:
-                if key not in entry["issues"]:
-                    continue
-                count = len(entry["issues"][key]) if key != "neg_scale" else ""
-                child = QtWidgets.QTreeWidgetItem([label, str(count)])
-                child.setData(0, QtCore.Qt.ItemDataRole.UserRole, (entry, key))
-                color = {"fix": "#7ccf8a", "manual": "#e0a05a"}.get(
-                    kind, "#9a9a9a")
-                if entry["blocked"] and kind == "fix":
-                    color = "#e0a05a"
-                child.setForeground(0, QtGui.QBrush(QtGui.QColor(color)))
-                top.addChild(child)
+            for entry in sorted(report, key=order):
+                self.tree.addTopLevelItem(self.make_item(entry))
+                counts[_sc_status(entry)] += 1
 
-            self.tree.addTopLevelItem(top)
+            shown = len(report) - counts["ignored"]
+            for i, (key, text) in enumerate((
+                    ("all", "All"), ("auto", "Auto fix"),
+                    ("manual", "By hand"), ("locked", "Locked"))):
+                n = len(report) if key == "all" else counts[key]
+                self.filter.setItemText(i, "{} ({})".format(text, n))
 
-        self.tree.expandAll()
-        self.status.setText(_sc_summary(report) if report
-                            else "No problems found in the scene.")
+            active = [e for e in report if not e.get("ignored_all")]
+            text = (_sc_summary(active) if shown
+                    else "No problems found in the scene.")
+            ignored = len(cmds.ls(list(_sc_ignore_load())) or [])
+            if ignored:
+                text += "  |  {} model(s) with ignored problems".format(ignored)
+            self.status.setText(text)
 
+            self.apply_filter()
+            self.restore_state(state)
+        finally:
+            self.tree.setUpdatesEnabled(True)
+            self._busy = False
+
+    def make_item(self, entry):
+        status = _sc_status(entry)
+        name = entry["transform"].rsplit("|", 1)[-1]
+        problems = []
+        for key, _, kind, _ in SC_ISSUES:
+            if key in entry["issues"] and kind != "info":
+                n = len(entry["issues"][key])
+                problems.append(SC_SHORT[key] if key == "neg_scale"
+                                else "{} {}".format(SC_SHORT[key], n))
+
+        top = QtWidgets.QTreeWidgetItem(
+            [name, ", ".join(problems) or "-", _SC_STATUS_TEXT[status]])
+        top.setData(0, _SC_ROLE, (entry["uid"], None))
+        top.setToolTip(0, entry["transform"])
+        top.setToolTip(1, ", ".join(problems))
+        color = QtGui.QBrush(QtGui.QColor(_SC_COLOR[status]))
+        top.setForeground(2, color)
+        if status == "ignored":
+            for col in range(3):
+                top.setForeground(col, color)
+        if entry["blocked"]:
+            top.setToolTip(2, "AUTO FIX skips it: " + entry["blocked"])
+
+        rows = [(k, entry["issues"][k], False) for k, _, _, _ in SC_ISSUES
+                if k in entry["issues"]]
+        rows += [(k, entry["ignored"][k], True) for k, _, _, _ in SC_ISSUES
+                 if k in entry.get("ignored", {})]
+
+        for key, ids, ignored in rows:
+            kind = SC_KIND[key]
+            if ignored:
+                state = "ignored"
+            elif kind == "fix" and not entry["blocked"]:
+                state = "auto"
+            elif kind == "info":
+                state = None
+            else:
+                state = "manual"
+
+            count = "" if key == "neg_scale" else str(len(ids))
+            child = QtWidgets.QTreeWidgetItem([
+                SC_LABEL[key], count,
+                _SC_STATUS_TEXT[state] if state else "info"])
+            child.setData(0, _SC_ROLE, (entry["uid"], key))
+            brush = QtGui.QBrush(QtGui.QColor(_SC_COLOR.get(state, "#9a9a9a")))
+            child.setForeground(0, brush)
+            child.setForeground(2, brush)
+            if key in SC_HELP:
+                for col in range(3):
+                    child.setToolTip(col, SC_HELP[key])
+            top.addChild(child)
+
+        return top
+
+    def apply_filter(self, *args):
+        word = self.search.text().strip().lower()
+        want = self.filter.currentData() or "all"
+        for i in range(self.tree.topLevelItemCount()):
+            item = self.tree.topLevelItem(i)
+            entry = self.entries.get(self.key_of(item)[0])
+            status = _sc_status(entry) if entry else "ignored"
+            hide = (word and word not in item.text(0).lower()) or (
+                want != "all" and status != want)
+            item.setHidden(bool(hide))
+
+    # ---------------------------------------------------------- Maya
     def picked(self):
-        return [i.data(0, QtCore.Qt.ItemDataRole.UserRole)
-                for i in self.tree.selectedItems()]
+        out = []
+        for item in self.tree.selectedItems():
+            if item.isHidden():
+                continue
+            uid, key = self.key_of(item)
+            if uid in self.entries:
+                out.append((self.entries[uid], key))
+        return out
+
+    def picked_entries(self):
+        out = []
+        for entry, _ in self.picked():
+            if entry not in out:
+                out.append(entry)
+        return out
 
     def select_in_maya(self):
+        if self._busy:
+            return
         items = []
         for entry, key in self.picked():
             if not cmds.objExists(entry["transform"]):
@@ -5667,15 +6072,102 @@ class _SceneCheckWindow(QtWidgets.QDialog):
             self.status.setText("The scene changed. Press Recheck.")
 
     def frame(self, *args):
+        if not self.picked():
+            self.status.setText("Select a model in the list, then press F.")
+            return
+        self.select_in_maya()
         try:
-            cmds.viewFit()
-        except Exception:
-            pass
+            _sc_frame()
+        except Exception as exc:
+            self.status.setText("Could not frame: {}".format(exc))
 
-    def recheck(self):
+    def isolate(self, *args):
+        models = [e["transform"] for e in self.picked_entries()
+                  if cmds.objExists(e["transform"])]
+        try:
+            on = _sc_isolate(models)
+        except Exception as exc:
+            self.status.setText("Could not isolate: {}".format(exc))
+            return
+        if on is None:
+            self.status.setText("No 3D view found for isolate.")
+        elif on and not models:
+            self.status.setText("Select a model in the list, then press I.")
+        else:
+            self.status.setText("Isolate on (press I again to show all)."
+                                if on else "Isolate off.")
+
+    # ---------------------------------------------------------- actions
+    def recheck(self, *args):
         global _SC_REPORT
-        _SC_REPORT = _sc_scan_scene()
+        _SC_REPORT = _sc_scan_scene(with_ignored=self.show_ignored.isChecked())
         self.fill(_SC_REPORT)
+
+    def recheck_one(self, uid):
+        global _SC_REPORT
+        old = self.entries.get(uid)
+        if old is None:
+            return
+        new = _sc_scan_one(old["transform"], self.show_ignored.isChecked())
+        report = []
+        for entry in _SC_REPORT:
+            if entry["uid"] != uid:
+                report.append(entry)
+            elif new is not None:
+                report.append(new)
+        _SC_REPORT = report
+        self.fill(_SC_REPORT)
+
+    def ignore(self, uid, key, on):
+        _sc_ignore_set(uid, key, on)
+        self.recheck_one(uid)
+
+    def build_menu(self, item):
+        uid, key = self.key_of(item)
+        entry = self.entries.get(uid)
+        if entry is None:
+            return None
+        if not item.isSelected():
+            self.tree.clearSelection()
+            item.setSelected(True)
+
+        menu = QtWidgets.QMenu(self)
+        menu.addAction("Frame   (F)", self.frame)
+        menu.addAction("Isolate on / off   (I)", self.isolate)
+        menu.addSeparator()
+        menu.addAction("Recheck this model", lambda: self.recheck_one(uid))
+        fix = menu.addAction("Fix this model", lambda: self.run_fix([entry]))
+        fix.setEnabled(_sc_fixable(entry))
+        menu.addSeparator()
+
+        if key is None:
+            if entry.get("ignored_all"):
+                menu.addAction("Stop ignoring this model",
+                               lambda: self.ignore(uid, None, False))
+            else:
+                menu.addAction("Ignore this model",
+                               lambda: self.ignore(uid, None, True))
+        elif key in entry.get("ignored", {}):
+            menu.addAction("Stop ignoring this problem",
+                           lambda: self.ignore(uid, key, False))
+        else:
+            menu.addAction("Ignore this problem on this model",
+                           lambda: self.ignore(uid, key, True))
+
+        menu.addSeparator()
+        name = entry["transform"].rsplit("|", 1)[-1]
+        menu.addAction(
+            "Copy name",
+            lambda: QtWidgets.QApplication.clipboard().setText(name))
+        return menu
+
+    def show_menu(self, pos):
+        item = self.tree.itemAt(pos)
+        if item is None:
+            return
+        menu = self.build_menu(item)
+        if menu is not None:
+            _sc_exec_menu(menu, self.tree.viewport().mapToGlobal(pos))
 
     def run_fix(self, entries):
         try:
@@ -5686,20 +6178,18 @@ class _SceneCheckWindow(QtWidgets.QDialog):
         self.recheck()
         self.status.setText(
             "Fixed {} model(s). Undo: Ctrl+Z. {}".format(
-                len(fixed), _sc_summary(_SC_REPORT)))
+                len(fixed), _sc_summary(
+                    [e for e in _SC_REPORT if not e.get("ignored_all")])))
 
     def fix_selected(self):
-        seen = []
-        for entry, _ in self.picked():
-            if entry not in seen:
-                seen.append(entry)
-        if not seen:
+        entries = self.picked_entries()
+        if not entries:
             self.status.setText("Select models in the list first.")
             return
-        self.run_fix(seen)
+        self.run_fix(entries)
 
     def fix_all(self):
-        self.run_fix(list(_SC_REPORT))
+        self.run_fix([e for e in _SC_REPORT if _sc_fixable(e)])
 
 
 def _sc_open_window(report):
@@ -5708,10 +6198,21 @@ def _sc_open_window(report):
     if _SC_WINDOW is None:
         _SC_WINDOW = _SceneCheckWindow()
 
-    _SC_WINDOW.fill(report)
+    if _SC_WINDOW.show_ignored.isChecked():
+        _SC_WINDOW.recheck()
+    else:
+        _SC_WINDOW.fill(report)
     _SC_WINDOW.show()
     _SC_WINDOW.raise_()
     return _SC_WINDOW
+
+
+def _sc_refresh_window():
+    if _SC_WINDOW is not None and _SC_WINDOW.isVisible():
+        if _SC_WINDOW.show_ignored.isChecked():
+            _SC_WINDOW.recheck()
+        else:
+            _SC_WINDOW.fill(_SC_REPORT)
 
 
 def _sc_button_check(self, *args):
@@ -5728,8 +6229,7 @@ def _sc_button_check(self, *args):
             "{} {}".format(label, len(entry["issues"][key]))
             for key, label, _, _ in SC_ISSUES if key in entry["issues"]))
 
-    if _SC_WINDOW is not None and _SC_WINDOW.isVisible():
-        _SC_WINDOW.fill(_SC_REPORT)
+    _sc_refresh_window()
 
     if _SC_REPORT:
         self.warning(_sc_summary(_SC_REPORT) + ". Press the list button.")
@@ -5784,8 +6284,7 @@ def _sc_button_fix(self, *args):
 
     _SC_REPORT = _sc_scan_scene()
 
-    if _SC_WINDOW is not None and _SC_WINDOW.isVisible():
-        _SC_WINDOW.fill(_SC_REPORT)
+    _sc_refresh_window()
 
     message = "AUTO FIX: {} model(s) repaired".format(len(fixed))
     left = [e for e in skipped if e in fixable]
@@ -5801,6 +6300,7 @@ def _sc_button_fix(self, *args):
 PrecisionTransformLive.scene_check = _sc_button_check
 PrecisionTransformLive.scene_check_list = _sc_button_list
 PrecisionTransformLive.auto_fix = _sc_button_fix
+
 
 _INSTANCE = None
 

@@ -1,5 +1,5 @@
 {
-  "version": "1.0.3",
-  "notes": "New SCENE CHECK with a problem list (the small button next to it) and AUTO FIX. AUTO FIX tests every model on a hidden copy first and never changes its shape.",
-  "sha256": "e5c25c177d9da3146a0dae0a84344d659840a6d85af1815183cc3b2ed826e5af"
+  "version": "1.0.4",
+  "notes": "Scene Check list: keeps its place on Recheck, one tidy row per model, search and filter, F frames, I isolates, right click menu, ignore models or problems (saved in the scene), the window remembers its place.",
+  "sha256": "747b1a983669b24c101c293f7c944ce2c53cddc02af987334c5b062d06450f64"
 }
