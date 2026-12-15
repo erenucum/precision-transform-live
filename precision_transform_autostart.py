@@ -5,7 +5,7 @@
 # ME_UV_DISPLAY_DENSITY_FIX
 
 # Written by the publish tool. Keep the format.
-__version__ = "1.0.4"
+__version__ = "1.0.5"
 UPDATE_REPO = "erenucum/precision-transform-live"
 
 import maya.cmds as cmds
@@ -5149,6 +5149,7 @@ class PrecisionTransformLive:
 
 # ME_SCENE_CHECK_V1
 # ME_SCENE_CHECK_V2
+# ME_SCENE_CHECK_V3
 # SCENE CHECK, problem list window and AUTO FIX.
 # AUTO FIX first runs on a hidden copy of each model and keeps
 # the change only if the shape did not move.
@@ -5478,7 +5479,7 @@ def _sc_shape_of(transform):
     ) or [None])[0]
 
 
-def _sc_apply_fixes(transform, skip=()):
+def _sc_apply_fixes(transform, skip=(), ngon_mode="quads", clean_history=False):
     """Fixes in a fixed order. Same result on a copy and the original.
     Problems in skip (ignored by the user) are left alone."""
     def scan():
@@ -5549,83 +5550,409 @@ def _sc_apply_fixes(transform, skip=()):
         r = scan()
 
     if r["ngons"]:
-        before = _sc_om.MFnMesh(_sc_dag(_sc_shape_of(transform))).numPolygons
-        cmds.polyTriangulate(_sc_ranges(transform + ".f", r["ngons"]),
-                             constructionHistory=True)
-        after = _sc_om.MFnMesh(_sc_dag(_sc_shape_of(transform))).numPolygons
-        new = r["ngons"] + list(range(before, after))
-        cmds.polyQuad(_sc_ranges(transform + ".f", new), angle=30,
-                      keepGroupBorder=True, keepTextureBorders=True,
-                      keepHardEdges=True, worldSpace=True,
-                      constructionHistory=True)
+        if ngon_mode == "tri":
+            # Last resort: Maya's own triangles = exactly the drawn shape.
+            cmds.polyTriangulate(_sc_ranges(transform + ".f", r["ngons"]),
+                                 constructionHistory=True)
+        else:
+            left = _sc_split_ngons(transform, r["ngons"], ngon_mode)
+            if left:
+                cmds.polyTriangulate(_sc_ranges(transform + ".f", left),
+                                     constructionHistory=True)
+
+    if clean_history:
+        # The model had no history before: keep it that way.
+        cmds.delete(transform, constructionHistory=True)
 
 
+# ------------------------------------------------------------ n-gon -> quads
+# Each n-gon is cut along its own corners only (no new points), into the
+# best quads: corners close to 90 degrees, flat, no thin slivers. A
+# triangle is used only where a quad cannot be made (odd corner count,
+# or a bent face).
+
+SC_NGON_MAX = 64      # bigger n-gons are cut into Maya's own triangles
+SC_TRI_COST = 8.0     # one triangle costs more than any usable quad
+SC_MODES = (
+    ("quads", 0.02),          # quads may bend up to 2 % of their size
+    ("flat quads", 0.0005),   # only flat quads
+    ("tri", None),            # Maya's own triangles
+)
+
+
+def _sc_angle(a, b, c):
+    """Corner angle at b, in degrees."""
+    import math
+    u = a - b
+    v = c - b
+    lu, lv = u.length(), v.length()
+    if lu < 1e-12 or lv < 1e-12:
+        return 0.0
+    d = max(-1.0, min(1.0, (u * v) / (lu * lv)))
+    return math.degrees(math.acos(d))
+
+
+def _sc_quad_plan(points, bend, forbid=()):
+    """Cuts [(i, j)] that split one face into quads, or None.
+    points: corner positions in face order. forbid: (i, j) pairs that
+    must not be cut (they already share another face)."""
+    om = _sc_om
+    n = len(points)
+    if n < 5 or n > SC_NGON_MAX:
+        return None
+
+    P = [om.MVector(p) for p in points]
+
+    # Face normal (Newell) and a flat 2D frame for the inside tests.
+    N = om.MVector()
+    for i in range(n):
+        a, b = P[i], P[(i + 1) % n]
+        N += om.MVector((a.y - b.y) * (a.z + b.z),
+                        (a.z - b.z) * (a.x + b.x),
+                        (a.x - b.x) * (a.y + b.y))
+    if N.length() < 1e-12:
+        return None
+    N.normalize()
+
+    U = None
+    for i in range(1, n):
+        d = P[i] - P[0]
+        d = d - N * (d * N)
+        if d.length() > 1e-9:
+            U = d.normal()
+            break
+    if U is None:
+        return None
+    V = N ^ U
+    Q = [((p - P[0]) * U, (p - P[0]) * V) for p in P]
+
+    size = max(max(abs(x), abs(y)) for x, y in Q) or 1.0
+    eps = size * size * 1e-9
+
+    def cross(o, a, b):
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+
+    def on_seg(p, q, r):
+        return (abs(cross(p, q, r)) <= eps
+                and min(p[0], q[0]) - 1e-9 <= r[0] <= max(p[0], q[0]) + 1e-9
+                and min(p[1], q[1]) - 1e-9 <= r[1] <= max(p[1], q[1]) + 1e-9)
+
+    def hit(a, b, c, d):
+        d1, d2 = cross(c, d, a), cross(c, d, b)
+        d3, d4 = cross(a, b, c), cross(a, b, d)
+        if (((d1 > eps and d2 < -eps) or (d1 < -eps and d2 > eps))
+                and ((d3 > eps and d4 < -eps) or (d3 < -eps and d4 > eps))):
+            return True
+        return on_seg(c, d, a) or on_seg(c, d, b) or on_seg(a, b, c) or on_seg(a, b, d)
+
+    # The flat outline must not cross itself.
+    for i in range(n):
+        for k in range(i + 2, n):
+            if i == 0 and k == n - 1:
+                continue
+            if hit(Q[i], Q[(i + 1) % n], Q[k], Q[(k + 1) % n]):
+                return None
+
+    def left(a, b, c):
+        return cross(a, b, c) > eps
+
+    def left_on(a, b, c):
+        return cross(a, b, c) >= -eps
+
+    def in_cone(i, j):
+        a0, a1, a2, b = Q[i - 1], Q[i], Q[(i + 1) % n], Q[j]
+        if left_on(a1, a2, a0):
+            return left(a1, b, a0) and left(b, a1, a2)
+        return not (left_on(a1, b, a2) and left_on(b, a1, a0))
+
+    forbid = set(tuple(sorted(x)) for x in forbid)
+    ok = [[False] * n for _ in range(n)]
+    for i in range(n):
+        ok[i][(i + 1) % n] = ok[(i + 1) % n][i] = True
+    for i in range(n):
+        for j in range(i + 2, n):
+            if i == 0 and j == n - 1:
+                continue
+            if (i, j) in forbid or not (in_cone(i, j) and in_cone(j, i)):
+                continue
+            good = True
+            for k in range(n):
+                k2 = (k + 1) % n
+                if k in (i, j) or k2 in (i, j):
+                    continue
+                if hit(Q[i], Q[j], Q[k], Q[k2]):
+                    good = False
+                    break
+            if good:
+                ok[i][j] = ok[j][i] = True
+
+    import math
+    F = [(p.x, p.y, p.z) for p in P]
+
+    def sub(a, b):
+        return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
+
+    def length(a):
+        return math.sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2])
+
+    def corner(a, b, c):
+        u, v = sub(F[a], F[b]), sub(F[c], F[b])
+        lu, lv = length(u), length(v)
+        if lu < 1e-12 or lv < 1e-12:
+            return 0.0
+        d = (u[0] * v[0] + u[1] * v[1] + u[2] * v[2]) / (lu * lv)
+        return math.degrees(math.acos(max(-1.0, min(1.0, d))))
+
+    def tri_cost(i, k, j):
+        if cross(Q[i], Q[k], Q[j]) <= eps:
+            return None
+        small = min(corner(j, i, k), corner(i, k, j), corner(k, j, i))
+        return SC_TRI_COST + max(0.0, 20.0 - small) / 20.0
+
+    def quad_cost(i, k, l, j):
+        c = (i, k, l, j)
+        for m in range(4):
+            if cross(Q[c[m]], Q[c[(m + 1) % 4]], Q[c[(m + 2) % 4]]) <= eps:
+                return None
+        d1, d2 = sub(F[k], F[i]), sub(F[l], F[i])
+        nrm = (d1[1] * d2[2] - d1[2] * d2[1],
+               d1[2] * d2[0] - d1[0] * d2[2],
+               d1[0] * d2[1] - d1[1] * d2[0])
+        ln = length(nrm)
+        diag = max(length(sub(F[i], F[l])), length(sub(F[k], F[j])), 1e-12)
+        dev = 0.0
+        if ln > 1e-12:
+            w = sub(F[j], F[i])
+            dev = abs(w[0] * nrm[0] + w[1] * nrm[1] + w[2] * nrm[2]) / ln / diag
+        if dev > bend:
+            return None
+        angles = [corner(c[m - 1], c[m], c[(m + 1) % 4]) for m in range(4)]
+        if min(angles) <= 5.0:
+            return None
+        sides = [length(sub(F[c[m]], F[c[(m + 1) % 4]])) for m in range(4)]
+        stretch = max(sides) / max(min(sides), 1e-12)
+        return (sum(abs(a - 90.0) for a in angles) / 90.0
+                + 0.05 * min(stretch, 20.0) + 20.0 * dev)
+
+    INF = float("inf")
+    best = [[INF] * n for _ in range(n)]
+    pick = [[None] * n for _ in range(n)]
+    for i in range(n - 1):
+        best[i][i + 1] = 0.0
+
+    for span in range(2, n):
+        for i in range(0, n - span):
+            j = i + span
+            if not ok[i][j] and not (i == 0 and j == n - 1):
+                continue
+            bi, top, choice = best[i], INF, None
+            for k in range(i + 1, j):
+                bik = bi[k]
+                if bik == INF:
+                    continue
+                bk = best[k]
+                if bk[j] < INF and bik + bk[j] + SC_TRI_COST < top:
+                    t = tri_cost(i, k, j)
+                    if t is not None and bik + bk[j] + t < top:
+                        top, choice = bik + bk[j] + t, (k,)
+                for l in range(k + 1, j):
+                    base = bik + bk[l] + best[l][j]
+                    # quads cost >= 0: skip what cannot win.
+                    if base >= top:
+                        continue
+                    q = quad_cost(i, k, l, j)
+                    if q is not None and base + q < top:
+                        top, choice = base + q, (k, l)
+            best[i][j] = top
+            pick[i][j] = choice
+
+    if best[0][n - 1] == INF:
+        return None
+
+    cuts = []
+    todo = [(0, n - 1)]
+    while todo:
+        i, j = todo.pop()
+        choice = pick[i][j]
+        if not choice:
+            continue
+        corners = (i,) + choice + (j,)
+        for a, b in zip(corners, corners[1:]):
+            if b - a > 1:
+                cuts.append((a, b))
+                todo.append((a, b))
+    return cuts
+
+
+def _sc_split_ngons(transform, faces, mode):
+    """Cut n-gons into quads. Returns the faces that could not be cut."""
+    bend = dict(SC_MODES)[mode]
+    shape = _sc_shape_of(transform)
+    dag = _sc_dag(shape)
+    fn = _sc_om.MFnMesh(dag)
+    pts = fn.getPoints(_sc_om.MSpace.kWorld)
+    counts, flat = fn.getVertices()
+
+    polys = []
+    faces_of = {}
+    at = 0
+    for f, n in enumerate(counts):
+        vs = list(flat[at:at + n])
+        at += n
+        polys.append(vs)
+        for v in vs:
+            faces_of.setdefault(v, set()).add(f)
+
+    it = _sc_om.MItMeshPolygon(dag)
+    plan = []
+    used = set()
+    left = []
+
+    for f in faces:
+        it.setIndex(f)
+        vs = polys[f]
+        n = len(vs)
+        if it.isHoled() or len(set(vs)) != n:
+            left.append(f)
+            continue
+
+        forbid = [(a, b) for a in range(n) for b in range(a + 2, n)
+                  if (faces_of[vs[a]] & faces_of[vs[b]]) - {f}]
+        cuts = _sc_quad_plan([pts[v] for v in vs], bend, forbid)
+        pairs = [frozenset((vs[a], vs[b])) for a, b in cuts or []]
+
+        if cuts is None or any(p in used for p in pairs):
+            left.append(f)
+            continue
+
+        used.update(pairs)
+        plan += [(vs[a], vs[b]) for a, b in cuts]
+
+    for a, b in plan:
+        cmds.polyConnectComponents(
+            ["{}.vtx[{}]".format(transform, a),
+             "{}.vtx[{}]".format(transform, b)],
+            constructionHistory=True)
+
+    if not left:
+        return []
+
+    # Whatever is still an n-gon now could not be cut into quads.
+    counts = _sc_om.MFnMesh(_sc_dag(_sc_shape_of(transform))).getVertices()[0]
+    return [f for f, k in enumerate(counts) if k > 4]
+
+
+# ------------------------------------------------------------ safety check
 def _sc_fingerprint(transform):
-    """What must not change: points, surface, open edges."""
+    """What must not change: points, drawn surface, open edges."""
     shape = _sc_shape_of(transform)
     dag = _sc_dag(shape)
     fn = _sc_om.MFnMesh(dag)
     pts = fn.getPoints(_sc_om.MSpace.kWorld)
     spots = {(round(p.x, 3), round(p.y, 3), round(p.z, 3)) for p in pts}
+    counts, flat = fn.getVertices()
+    tri_counts, tri_flat = fn.getTriangles()
 
+    # Surface as Maya draws it (its own triangles), each face once,
+    # so lamina copies do not count twice.
     area = 0.0
     seen = set()
-    it = _sc_om.MItMeshPolygon(dag)
-    while not it.isDone():
+    at = 0
+    t_at = 0
+    V = _sc_om.MVector
+    for f, n in enumerate(counts):
         key = tuple(sorted(
             (round(pts[v].x, 4), round(pts[v].y, 4), round(pts[v].z, 4))
-            for v in it.getVertices()
-        ))
+            for v in flat[at:at + n]))
+        at += n
+        tris = tri_counts[f]
         if key not in seen:
             seen.add(key)
-            area += it.getArea(_sc_om.MSpace.kWorld)
-        it.next()
+            for t in range(tris):
+                a, b, c = tri_flat[t_at + 3 * t:t_at + 3 * t + 3]
+                pa = V(pts[a])
+                area += ((V(pts[b]) - pa) ^ (V(pts[c]) - pa)).length() * 0.5
+        t_at += 3 * tris
 
     r = _sc_scan(shape)
     return spots, area, len(r["borders"]), len(r["nm_edges"])
 
 
-def _sc_same_shape(before, after):
+def _sc_shape_change(before, after):
+    """None if the shape is the same, else why not (for the list)."""
     spots_b, area_b, border_b, nm_b = before
     spots_a, area_a, border_a, nm_a = after
-    return (
-        spots_a <= spots_b
-        and abs(area_a - area_b) <= max(1e-6, area_b * 0.005)
-        and border_a <= border_b
-        and nm_a <= nm_b
-    )
+    if not spots_a <= spots_b:
+        return "a point would move"
+    if abs(area_a - area_b) > max(1e-6, area_b * 0.005):
+        return "surface would change {:.2f}%".format(
+            100.0 * abs(area_a - area_b) / max(area_b, 1e-12))
+    if border_a > border_b:
+        return "it would get new open edges"
+    if nm_a > nm_b:
+        return "it would get new non-manifold edges"
+    return None
+
+
+def _sc_same_shape(before, after):
+    return _sc_shape_change(before, after) is None
+
+
+_SC_NOTES = {}
 
 
 def _sc_fix_entry(entry):
-    """True if fixed. Tries a hidden copy first."""
+    """True if fixed. Tries each way on a hidden copy first, best first.
+    The result (how, or why not) goes to _SC_NOTES[uid]."""
     transform = entry["transform"]
+    skip = entry.get("skip", ())
+    clean = not cmds.listHistory(_sc_shape_of(transform), pruneDagObjects=True)
     before = _sc_fingerprint(transform)
+    has_ngons = "ngons" in entry["issues"]
+    why = None
 
-    copy = cmds.duplicate(transform, returnRootsOnly=True)[0]
-    copy = cmds.ls(copy, long=True)[0]
+    for mode, _ in (SC_MODES if has_ngons else SC_MODES[:1]):
+        copy = cmds.duplicate(transform, returnRootsOnly=True)[0]
+        copy = cmds.ls(copy, long=True)[0]
+        try:
+            for child in cmds.listRelatives(
+                copy, children=True, fullPath=True, type="transform"
+            ) or []:
+                cmds.delete(child)
+            _sc_apply_fixes(copy, skip, mode, False)
+            why = _sc_shape_change(before, _sc_fingerprint(copy))
+        except Exception as exc:
+            why = "error: {}".format(exc)
+        finally:
+            cmds.delete(copy)
 
-    try:
-        for child in cmds.listRelatives(
-            copy, children=True, fullPath=True, type="transform"
-        ) or []:
-            cmds.delete(child)
+        if why is None:
+            break
+        print("[Auto Fix]", transform, mode, "->", why)
 
-        _sc_apply_fixes(copy, entry.get("skip", ()))
-        safe = _sc_same_shape(before, _sc_fingerprint(copy))
-    except Exception as exc:
-        print("[Auto Fix]", transform, exc)
-        safe = False
-    finally:
-        cmds.delete(copy)
-
-    if not safe:
+    if why is not None:
+        _SC_NOTES[entry.get("uid")] = "Not fixed: " + why
         return False
 
-    _sc_apply_fixes(transform, entry.get("skip", ()))
+    def sides():
+        counts = _sc_om.MFnMesh(
+            _sc_dag(_sc_shape_of(transform))).getVertices()[0]
+        return list(counts).count(3), list(counts).count(4)
 
-    if not _sc_same_shape(before, _sc_fingerprint(transform)):
-        raise RuntimeError(transform + " changed shape.")
+    tri0, quad0 = sides()
+    _sc_apply_fixes(transform, skip, mode, clean)
+    why = _sc_shape_change(before, _sc_fingerprint(transform))
+    if why is not None:
+        raise RuntimeError("{} changed shape ({}).".format(transform, why))
 
+    note = "Fixed"
+    if has_ngons:
+        tri1, quad1 = sides()
+        note = "Fixed, n-gons cut into {} quads, {} triangles".format(
+            max(0, quad1 - quad0), max(0, tri1 - tri0))
+        if mode != "quads":
+            note += " (the faces are bent)"
+    _SC_NOTES[entry.get("uid")] = note
     return True
 
 
@@ -5664,6 +5991,25 @@ def _sc_fix(entries):
         raise error
 
     return fixed, skipped
+
+
+def _sc_fix_message(fixed, skipped, tried):
+    import re
+    quads = tris = 0
+    for e in fixed:
+        m = re.search(r"into (\d+) quads, (\d+) triangles",
+                      _SC_NOTES.get(e.get("uid"), ""))
+        if m:
+            quads += int(m.group(1))
+            tris += int(m.group(2))
+    text = "Fixed {} model(s)".format(len(fixed))
+    if quads or tris:
+        text += " (n-gons cut into {} quads, {} triangles)".format(quads, tris)
+    left = [e for e in skipped if e in tried and _sc_fixable(e)]
+    if left:
+        text += ". {} not fixed, the shape would change: hover \"Not fixed\" in the list".format(
+            len(left))
+    return text + ". Undo: Ctrl+Z."
 
 
 def _sc_summary(report):
@@ -5994,6 +6340,13 @@ class _SceneCheckWindow(QtWidgets.QDialog):
                 top.setForeground(col, color)
         if entry["blocked"]:
             top.setToolTip(2, "AUTO FIX skips it: " + entry["blocked"])
+        note = _SC_NOTES.get(entry["uid"], "")
+        if note.startswith("Not fixed") and status == "auto":
+            # AUTO FIX tried and kept the model as it was: say why.
+            top.setText(2, "Not fixed")
+            top.setForeground(2, QtGui.QBrush(QtGui.QColor(_SC_COLOR["manual"])))
+            for col in range(3):
+                top.setToolTip(col, note)
 
         rows = [(k, entry["issues"][k], False) for k, _, _, _ in SC_ISSUES
                 if k in entry["issues"]]
@@ -6176,10 +6529,9 @@ class _SceneCheckWindow(QtWidgets.QDialog):
             self.status.setText("AUTO FIX stopped, nothing changed: {}".format(exc))
             return
         self.recheck()
-        self.status.setText(
-            "Fixed {} model(s). Undo: Ctrl+Z. {}".format(
-                len(fixed), _sc_summary(
-                    [e for e in _SC_REPORT if not e.get("ignored_all")])))
+        self.status.setText(_sc_fix_message(fixed, skipped, entries) + "  " +
+                            _sc_summary([e for e in _SC_REPORT
+                                         if not e.get("ignored_all")]))
 
     def fix_selected(self):
         entries = self.picked_entries()
@@ -6286,10 +6638,7 @@ def _sc_button_fix(self, *args):
 
     _sc_refresh_window()
 
-    message = "AUTO FIX: {} model(s) repaired".format(len(fixed))
-    left = [e for e in skipped if e in fixable]
-    if left:
-        message += ", {} left as they were (shape would change)".format(len(left))
+    message = "AUTO FIX: " + _sc_fix_message(fixed, skipped, fixable).rstrip(".")
     if _SC_REPORT:
         message += ". Still to check by hand: {}. See the list.".format(
             len(_SC_REPORT))

@@ -1,5 +1,5 @@
 {
-  "version": "1.0.4",
-  "notes": "Scene Check list: keeps its place on Recheck, one tidy row per model, search and filter, F frames, I isolates, right click menu, ignore models or problems (saved in the scene), the window remembers its place.",
-  "sha256": "747b1a983669b24c101c293f7c944ce2c53cddc02af987334c5b062d06450f64"
+  "version": "1.0.5",
+  "notes": "AUTO FIX now cuts n-gons into clean quads along their own corners (square corners, no slivers, triangles only where needed) and also fixes bent n-gons. The list says why a model was not fixed.",
+  "sha256": "1b7e06c836e72525c94948a72c4cf4bcc3243f75ad0211d7ce3e997aab5cdc3c"
 }
