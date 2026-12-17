@@ -1,5 +1,5 @@
 {
-  "version": "1.0.5",
-  "notes": "AUTO FIX now cuts n-gons into clean quads along their own corners (square corners, no slivers, triangles only where needed) and also fixes bent n-gons. The list says why a model was not fixed.",
-  "sha256": "1b7e06c836e72525c94948a72c4cf4bcc3243f75ad0211d7ce3e997aab5cdc3c"
+  "version": "1.0.6",
+  "notes": "New UNREAL OPTIMIZE row at the bottom: Mesh Pivot and Group Pivot move the real origin to the Maya pivot, so pivots arrive correctly in Unreal. Nothing moves in the scene, instances are kept. Unlock frees locked or keyed channels.",
+  "sha256": "dc9601e74edbe4d842d73504810f8d9e74f3355bce819069a88948ab8485717a"
 }

@@ -5,7 +5,7 @@
 # ME_UV_DISPLAY_DENSITY_FIX
 
 # Written by the publish tool. Keep the format.
-__version__ = "1.0.5"
+__version__ = "1.0.6"
 UPDATE_REPO = "erenucum/precision-transform-live"
 
 import maya.cmds as cmds
@@ -5065,6 +5065,12 @@ class PrecisionTransformLive:
 
 
         # ---------------------------------------------
+        # UNREAL OPTIMIZE (small, v1.0.6)
+        # ---------------------------------------------
+
+        self._ue_build(root)
+
+        # ---------------------------------------------
         # VERSION / UPDATE
         # ---------------------------------------------
 
@@ -6649,6 +6655,447 @@ def _sc_button_fix(self, *args):
 PrecisionTransformLive.scene_check = _sc_button_check
 PrecisionTransformLive.scene_check_list = _sc_button_list
 PrecisionTransformLive.auto_fix = _sc_button_fix
+
+
+# ME_UNREAL_OPTIMIZE_V1
+# UNREAL OPTIMIZE: Unreal uses a mesh's (or group's) own origin as
+# its pivot, not the pivot shown in Maya. These tools move the origin
+# to the Maya pivot. Nothing moves in the scene, instances stay
+# instances. The result is measured, and undone if anything moved.
+
+UE_TOL = 0.01  # cm
+UE_PIVOTS = (
+    "rotatePivot", "scalePivot",
+    "rotatePivotTranslate", "scalePivotTranslate"
+)
+UE_CHANNELS = (
+    "translate", "rotate", "scale", "rotatePivot", "scalePivot"
+)
+UE_KEEP = ("MWAY_OWNED_GRP",)
+
+
+def _ue_uuid(node):
+    return cmds.ls(node, uuid=True)[0]
+
+
+def _ue_parent(path):
+    return path.rsplit("|", 1)[0]
+
+
+def _ue_unique(paths):
+    """One path per node (an instanced node has several)."""
+    found = {}
+    for path in paths:
+        found.setdefault(_ue_uuid(path), path)
+    return list(found.values())
+
+
+def _ue_protected(path):
+    """True for locked nodes, e.g. another artist's MWAY preview."""
+    parts = path.split("|")[1:]
+    return any(
+        cmds.lockNode(
+            "|" + "|".join(parts[:i + 1]), query=True, lock=True
+        )[0]
+        for i in range(len(parts))
+    )
+
+
+def _ue_plugs(node, channels=UE_CHANNELS):
+    for channel in channels:
+        for axis in ("", "X", "Y", "Z"):
+            yield "{}.{}{}".format(node, channel, axis)
+
+
+def _ue_blocked(node, channels=UE_CHANNELS):
+    if cmds.referenceQuery(node, isNodeReferenced=True):
+        return "comes from a reference"
+
+    for plug in _ue_plugs(node, channels):
+        if cmds.getAttr(plug, lock=True):
+            return plug.rsplit(".", 1)[1] + " is locked (use UNLOCK)"
+        if cmds.connectionInfo(plug, isDestination=True):
+            return plug.rsplit(".", 1)[1] + " is keyed or connected (use UNLOCK)"
+
+    return None
+
+
+def _ue_samples(shape):
+    """World position of a few vertices, to prove nothing moved."""
+    count = cmds.polyEvaluate(shape, vertex=True)
+    ids = sorted({0, count // 4, count // 2, 3 * count // 4, count - 1})
+    return [
+        (i, cmds.xform(
+            "{}.vtx[{}]".format(shape, i), query=True,
+            worldSpace=True, translation=True
+        ))
+        for i in ids
+    ]
+
+
+def _ue_moved(before):
+    moved = []
+    for shape, samples in before.items():
+        for i, old in samples:
+            new = cmds.xform(
+                "{}.vtx[{}]".format(shape, i), query=True,
+                worldSpace=True, translation=True
+            )
+            if max(abs(a - b) for a, b in zip(old, new)) > UE_TOL:
+                moved.append(_ue_parent(shape))
+                break
+    return moved
+
+
+def _ue_local_pivot(node):
+    """The Maya pivot of this path, in the node's own space."""
+    world = _sc_om.MMatrix(cmds.xform(
+        node, query=True, worldSpace=True, matrix=True
+    ))
+    return _sc_om.MPoint(cmds.xform(
+        node, query=True, worldSpace=True, rotatePivot=True
+    )) * world.inverse()
+
+
+def _ue_set_origin(nodes, pivot):
+    """Move the origin of these transforms to pivot (own space)."""
+    shift = _sc_om.MMatrix([
+        1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0,
+        pivot.x, pivot.y, pivot.z, 1
+    ])
+    old = [
+        (n, _sc_om.MMatrix(cmds.xform(
+            n, query=True, objectSpace=True, matrix=True
+        )))
+        for n in nodes
+    ]
+    for node, matrix in old:
+        for attr in UE_PIVOTS:
+            cmds.setAttr(node + "." + attr, 0, 0, 0, type="double3")
+        cmds.xform(node, objectSpace=True, matrix=list(shift * matrix))
+
+
+def _ue_mesh_job(shape):
+    """(job, reason). job: shape path, all paths, all transforms."""
+    paths = cmds.ls(shape, allPaths=True, long=True)
+    nodes = _ue_unique([_ue_parent(p) for p in paths])
+
+    for node in nodes:
+        if cmds.listRelatives(
+            node, children=True, type="transform", fullPath=True
+        ):
+            return None, "has objects parented under it"
+        if len(cmds.listRelatives(
+            node, shapes=True, noIntermediate=True, fullPath=True
+        ) or []) != 1:
+            return None, "has more than one shape"
+        reason = _ue_blocked(node)
+        if reason:
+            return None, reason
+
+    return (shape, paths, nodes), None
+
+
+def _ue_group_job(group):
+    """(job, reason). job: group path, group copies, children."""
+    if group.rsplit("|", 1)[1] in UE_KEEP:
+        return None, "is the MWAY root group"
+    if cmds.listRelatives(group, shapes=True, fullPath=True):
+        return None, "is an object, not a group"
+
+    children = cmds.listRelatives(
+        group, children=True, type="transform", fullPath=True
+    ) or []
+    if not children:
+        return None, "is empty"
+
+    parents = [
+        cmds.listRelatives(c, allParents=True, fullPath=True)
+        for c in children
+    ]
+    families = [{_ue_uuid(p) for p in found} for found in parents]
+    if any(f != families[0] for f in families):
+        return None, "shares only some of its parts with other groups"
+
+    groups = _ue_unique(parents[0])
+    children = _ue_unique(children)
+
+    for node in groups:
+        reason = _ue_blocked(node)
+        if reason:
+            return None, reason
+    for node in children:
+        reason = _ue_blocked(node, ("translate",))
+        if reason:
+            return None, "{}: {}".format(node.rsplit("|", 1)[1], reason)
+
+    return (group, groups, children), None
+
+
+def _ue_run(self, title, jobs, before, work):
+    """Run work(job) for every job in one undo step, then verify."""
+    import uuid
+
+    chunk = "ME Unreal " + uuid.uuid4().hex[:8]
+    selection = cmds.ls(selection=True, long=True) or []
+    error = None
+
+    cmds.undoInfo(openChunk=True, chunkName=chunk)
+    cmds.waitCursor(state=True)
+    try:
+        for job in jobs:
+            work(job)
+        moved = _ue_moved(before)
+        if moved:
+            error = "these parts would move: " + ", ".join(moved[:5])
+        if selection:
+            cmds.select(selection, replace=True)
+    except Exception as exc:
+        error = str(exc)
+    finally:
+        cmds.waitCursor(state=False)
+        cmds.undoInfo(closeChunk=True)
+
+    if error:
+        self._rollback_chunk(chunk)
+        self.warning("{}: nothing changed, {}".format(title, error))
+        return False
+    return True
+
+
+def _ue_ready(self):
+    if cmds.currentUnit(query=True, linear=True) != "cm":
+        self.warning("Set the working unit to centimeter first.")
+        return False
+    if not cmds.undoInfo(query=True, state=True):
+        self.warning("Turn Undo on first.")
+        return False
+    return True
+
+
+def _ue_report(self, title, message, skipped):
+    for node, reason in skipped:
+        print("[{}] skipped {}: {}".format(title, node, reason))
+    if skipped:
+        message += " | {} skipped, see Script Editor".format(len(skipped))
+    print("[{}] {}".format(title, message))
+    self.info("{}: {}".format(title, message))
+
+
+def _ue_mesh_pivot(self, *args):
+    title = "MESH PIVOT"
+    if not _ue_ready(self):
+        return
+
+    selection = cmds.ls(selection=True, long=True, objectsOnly=True) or []
+    if selection:
+        shapes = cmds.ls(
+            selection, dag=True, type="mesh",
+            noIntermediate=True, long=True
+        ) or []
+    else:
+        shapes = cmds.ls(
+            type="mesh", noIntermediate=True, long=True
+        ) or []
+
+    shapes = [s for s in _ue_unique(shapes) if not _ue_protected(s)]
+    jobs, skipped = [], []
+    for shape in shapes:
+        job, reason = _ue_mesh_job(shape)
+        if job:
+            jobs.append(job)
+        else:
+            skipped.append((_ue_parent(shape), reason))
+
+    if not jobs:
+        _ue_report(self, title, "nothing to do", skipped)
+        return
+
+    if not selection and cmds.confirmDialog(
+        title=title,
+        message=(
+            "Nothing is selected.\n"
+            "Fix the origin of all {} meshes in the scene?\n\n"
+            "Their construction history is deleted. Undo: Ctrl+Z."
+        ).format(len(jobs)),
+        button=["Fix", "Cancel"],
+        defaultButton="Fix",
+        cancelButton="Cancel",
+        dismissString="Cancel"
+    ) != "Fix":
+        return
+
+    before = {p: _ue_samples(p) for job in jobs for p in job[1]}
+
+    def work(job):
+        shape, _paths, nodes = job
+        pivot = _ue_local_pivot(_ue_parent(shape))
+        cmds.delete(shape, constructionHistory=True)
+        cmds.move(
+            -pivot.x, -pivot.y, -pivot.z, shape + ".vtx[*]",
+            relative=True, objectSpace=True
+        )
+        _ue_set_origin(nodes, pivot)
+
+    if _ue_run(self, title, jobs, before, work):
+        _ue_report(self, title, "{} mesh(es), {} copies in place".format(
+            len(jobs), len(before)), skipped)
+
+
+def _ue_group_pivot(self, *args):
+    title = "GROUP PIVOT"
+    if not _ue_ready(self):
+        return
+
+    selection = cmds.ls(
+        selection=True, long=True, type="transform"
+    ) or []
+    if not selection:
+        self.warning("Select the assembly groups first.")
+        return
+
+    jobs, skipped, done = [], [], set()
+    for group in selection:
+        if _ue_uuid(group) in done or _ue_protected(group):
+            continue
+        job, reason = _ue_group_job(group)
+        if job:
+            jobs.append(job)
+            done.update(_ue_uuid(g) for g in job[1])
+        else:
+            skipped.append((group, reason))
+
+    if not jobs:
+        _ue_report(self, title, "nothing to do", skipped)
+        return
+
+    before = {
+        shape: _ue_samples(shape)
+        for job in jobs for group in job[1]
+        for shape in cmds.ls(
+            group, dag=True, type="mesh",
+            noIntermediate=True, long=True
+        ) or []
+    }
+
+    def work(job):
+        group, groups, children = job
+        pivot = _ue_local_pivot(group)
+        for child in children:
+            x, y, z = cmds.getAttr(child + ".translate")[0]
+            cmds.setAttr(
+                child + ".translate",
+                x - pivot.x, y - pivot.y, z - pivot.z, type="double3"
+            )
+        _ue_set_origin(groups, pivot)
+
+    if _ue_run(self, title, jobs, before, work):
+        _ue_report(self, title, "{} group(s), {} parts in place".format(
+            sum(len(job[1]) for job in jobs), len(before)), skipped)
+
+
+def _ue_unlock(self, *args):
+    """Unlock transforms and drop keys that block the pivot tools."""
+    title = "UNLOCK"
+    selection = cmds.ls(
+        selection=True, long=True, type="transform"
+    ) or []
+    if not selection:
+        self.warning("Select the skipped objects first.")
+        return
+
+    nodes = []
+    for node in selection:
+        nodes.append(node)
+        for shape in cmds.listRelatives(
+            node, shapes=True, noIntermediate=True, fullPath=True
+        ) or []:
+            nodes += [
+                _ue_parent(p)
+                for p in cmds.ls(shape, allPaths=True, long=True)
+            ]
+
+    count, left = 0, []
+    cmds.undoInfo(openChunk=True, chunkName="ME Unreal Unlock")
+    try:
+        for node in _ue_unique(nodes):
+            if _ue_protected(node) or cmds.referenceQuery(
+                node, isNodeReferenced=True
+            ):
+                left.append((node, "is protected"))
+                continue
+            for plug in _ue_plugs(node):
+                if cmds.getAttr(plug, lock=True):
+                    cmds.setAttr(plug, lock=False)
+                    count += 1
+                for source in cmds.listConnections(
+                    plug, source=True, destination=False, plugs=True
+                ) or []:
+                    kind = cmds.nodeType(source.split(".")[0])
+                    if kind.startswith("animCurve"):
+                        cmds.disconnectAttr(source, plug)
+                        count += 1
+                    else:
+                        left.append((plug, "driven by " + source))
+    finally:
+        cmds.undoInfo(closeChunk=True)
+
+    _ue_report(self, title, "{} channel(s) freed".format(count), left)
+
+
+def _ue_build(self, parent):
+    """Small row at the bottom of the panel (no frame)."""
+    cmds.setParent(parent)
+    cmds.separator(height=5, style="in", parent=parent)
+    cmds.text(
+        label="UNREAL OPTIMIZE",
+        font="smallPlainLabelFont",
+        align="left",
+        height=14,
+        parent=parent
+    )
+
+    row = cmds.formLayout(
+        height=20, numberOfDivisions=100, parent=parent
+    )
+    tools = (
+        ("Mesh Pivot", self.unreal_mesh_pivot, 0, 37,
+         "Origin = Maya pivot, for Unreal. Selected meshes and all "
+         "their instances; nothing selected = whole scene. "
+         "Deletes construction history."),
+        ("Group Pivot", self.unreal_group_pivot, 37, 76,
+         "Origin = Maya pivot for the selected assembly groups. "
+         "The parts inside do not move."),
+        ("Unlock", self.unreal_unlock, 76, 100,
+         "Unlock the selected objects and remove keys that stop "
+         "the pivot tools."),
+    )
+    for label, callback, left, right, tip in tools:
+        item = cmds.button(
+            label=label,
+            height=20,
+            backgroundColor=(0.294, 0.408, 0.384),
+            enableBackground=True,
+            annotation=tip,
+            command=callback,
+            parent=row
+        )
+        cmds.formLayout(
+            row,
+            edit=True,
+            attachForm=[(item, "top", 0), (item, "bottom", 0)],
+            attachPosition=[
+                (item, "left", 0 if left == 0 else 1, left),
+                (item, "right", 0 if right == 100 else 1, right)
+            ]
+        )
+    cmds.setParent(parent)
+
+
+PrecisionTransformLive.unreal_mesh_pivot = _ue_mesh_pivot
+PrecisionTransformLive.unreal_group_pivot = _ue_group_pivot
+PrecisionTransformLive.unreal_unlock = _ue_unlock
+PrecisionTransformLive._ue_build = _ue_build
 
 
 _INSTANCE = None
