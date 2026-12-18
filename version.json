@@ -1,5 +1,5 @@
 {
-  "version": "1.0.6",
-  "notes": "New UNREAL OPTIMIZE row at the bottom: Mesh Pivot and Group Pivot move the real origin to the Maya pivot, so pivots arrive correctly in Unreal. Nothing moves in the scene, instances are kept. Unlock frees locked or keyed channels.",
-  "sha256": "dc9601e74edbe4d842d73504810f8d9e74f3355bce819069a88948ab8485717a"
+  "version": "1.0.7",
+  "notes": "UNREAL OPTIMIZE: new Check button (Export Check). Finds what makes an FBX arrive wrong in Unreal: hidden old shapes (FBX exports them instead of the real mesh), construction history, empty meshes, pivot not at origin, modular sizes not on whole cm. One click removes the hidden old shapes.",
+  "sha256": "bedd017c9cc7b1573a1d9ba01e60929d76f9023a16feb9227d502ce7d6218d69"
 }

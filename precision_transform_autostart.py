@@ -5,7 +5,7 @@
 # ME_UV_DISPLAY_DENSITY_FIX
 
 # Written by the publish tool. Keep the format.
-__version__ = "1.0.6"
+__version__ = "1.0.7"
 UPDATE_REPO = "erenucum/precision-transform-live"
 
 import maya.cmds as cmds
@@ -5065,7 +5065,7 @@ class PrecisionTransformLive:
 
 
         # ---------------------------------------------
-        # UNREAL OPTIMIZE (small, v1.0.6)
+        # UNREAL OPTIMIZE (small, v1.0.6+)
         # ---------------------------------------------
 
         self._ue_build(root)
@@ -7043,6 +7043,188 @@ def _ue_unlock(self, *args):
     _ue_report(self, title, "{} channel(s) freed".format(count), left)
 
 
+# ---------------------------------------------------------------
+# EXPORT CHECK (v1.0.7): finds what makes an FBX arrive wrong in
+# Unreal. Read-only, except the "Remove hidden old shapes" button.
+# ---------------------------------------------------------------
+
+UE_CHECK_WIN = "meUnrealExportCheck"
+UE_GRID_WORDS = ("wall", "floor", "trim", "roof", "corner", "stair", "sweep")
+UE_LEVELS = {"ERROR": 0, "WARN": 1, "INFO": 2}
+
+
+def _ue_check_targets():
+    """Transforms that own a mesh: selection, or the whole scene."""
+    sel = cmds.ls(selection=True, long=True, objectsOnly=True) or []
+    if sel:
+        shapes = cmds.ls(sel, dag=True, type="mesh", long=True) or []
+    else:
+        shapes = cmds.ls(type="mesh", long=True) or []
+    found = []
+    for shape in shapes:
+        for parent in cmds.listRelatives(
+            shape, parent=True, fullPath=True
+        ) or []:
+            if parent not in found:
+                found.append(parent)
+    return _ue_unique(found)
+
+
+def _ue_object_bounds(shape):
+    sel = _sc_om.MSelectionList()
+    sel.add(shape)
+    points = _sc_om.MFnMesh(sel.getDagPath(0)).getPoints(
+        _sc_om.MSpace.kObject
+    )
+    if not len(points):
+        return None
+    low = [min(p[i] for p in points) for i in range(3)]
+    high = [max(p[i] for p in points) for i in range(3)]
+    return low, high
+
+
+def _ue_check_one(node):
+    """[(level, text)], [hidden shapes that can be removed]"""
+    issues, hidden = [], []
+    if cmds.referenceQuery(node, isNodeReferenced=True):
+        return issues, hidden
+
+    shapes = cmds.listRelatives(
+        node, shapes=True, fullPath=True, type="mesh"
+    ) or []
+    live = [s for s in shapes if not cmds.getAttr(s + ".intermediateObject")]
+    dead = [s for s in shapes if cmds.getAttr(s + ".intermediateObject")]
+
+    if not live:
+        issues.append(("WARN", "only a hidden history shape (left by Separate / Duplicate Face) - do not export it"))
+        return issues, hidden
+    if len(live) > 1:
+        issues.append(("WARN", "{} visible shapes in one object".format(len(live))))
+
+    shape = live[0]
+    history = cmds.listConnections(
+        shape + ".inMesh", source=True, destination=False
+    )
+    if dead and not history:
+        issues.append(("ERROR", "hidden old shape - FBX may export it instead"))
+        hidden += dead
+    elif history:
+        issues.append(("WARN", "construction history - Delete History before export"))
+
+    faces = cmds.polyEvaluate(shape, face=True)
+    if not isinstance(faces, int) or faces == 0:
+        issues.append(("ERROR", "empty mesh - Unreal import error"))
+        return issues, hidden
+
+    pivot = cmds.xform(node, query=True, objectSpace=True, rotatePivot=True)
+    if max(abs(v) for v in pivot) > UE_TOL:
+        issues.append(("WARN", "pivot is not the origin - use Mesh Pivot"))
+
+    if any(v < 0 for v in cmds.getAttr(node + ".scale")[0]):
+        issues.append(("WARN", "negative scale (mirrored)"))
+
+    name = node.rsplit("|", 1)[1].lower()
+    if any(word in name for word in UE_GRID_WORDS):
+        bounds = _ue_object_bounds(shape)
+        if bounds:
+            low, high = bounds
+            off = [v for v in low + high if abs(v - round(v)) > 0.05]
+            if off:
+                size = " x ".join("{:g}".format(round(h - l, 2)) for l, h in zip(low, high))
+                issues.append(("WARN", "not on whole cm, size " + size))
+            up = 1 if cmds.upAxis(query=True, axis=True) == "y" else 2
+            if low[up] < -0.05:
+                issues.append(("WARN", "starts {:g} cm below its origin".format(round(-low[up], 2))))
+
+    reason = _ue_blocked(node)
+    if reason:
+        issues.append(("INFO", reason))
+    return issues, hidden
+
+
+def _ue_export_check(self, *args):
+    _ue_check_run(self, _ue_check_targets())
+
+
+def _ue_check_run(self, targets):
+    targets = [t for t in targets if cmds.objExists(t)]
+    rows, hidden = [], []
+    for node in targets:
+        issues, dead = _ue_check_one(node)
+        hidden += dead
+        for level, text in issues:
+            rows.append((level, node, text))
+    rows.sort(key=lambda r: (UE_LEVELS[r[0]], r[1]))
+    _ue_check_window(self, targets, rows, hidden)
+
+
+def _ue_remove_hidden(self, targets, hidden):
+    hidden = [s for s in hidden if cmds.objExists(s)]
+    if not hidden:
+        return
+    cmds.undoInfo(openChunk=True, chunkName="ME remove hidden shapes")
+    try:
+        cmds.delete(hidden)
+    finally:
+        cmds.undoInfo(closeChunk=True)
+    self.info("EXPORT CHECK: {} hidden old shape(s) removed. Save the scene.".format(len(hidden)))
+    _ue_check_run(self, targets)
+
+
+def _ue_check_window(self, targets, rows, hidden):
+    if cmds.window(UE_CHECK_WIN, exists=True):
+        cmds.deleteUI(UE_CHECK_WIN)
+
+    errors = sum(1 for r in rows if r[0] == "ERROR")
+    warns = sum(1 for r in rows if r[0] == "WARN")
+    notes = len(rows) - errors - warns
+    if errors or warns:
+        head = "{} error, {} warning, {} note  ({} objects checked)".format(
+            errors, warns, notes, len(targets))
+        color = (0.55, 0.25, 0.22) if errors else (0.55, 0.45, 0.2)
+    else:
+        head = "READY FOR EXPORT  ({} objects checked{})".format(
+            len(targets), ", {} note".format(notes) if notes else "")
+        color = (0.25, 0.45, 0.3)
+
+    win = cmds.window(UE_CHECK_WIN, title="Unreal Export Check",
+                      widthHeight=(560, 380), sizeable=True)
+    form = cmds.formLayout(numberOfDivisions=100)
+    title = cmds.text(label="  " + head, align="left", height=26,
+                      font="boldLabelFont", backgroundColor=color)
+    nodes = [r[1] for r in rows]
+    lines = ["{:<6}{}  -  {}".format(r[0], r[1].rsplit("|", 1)[1], r[2]) for r in rows]
+
+    def pick(*args):
+        picked = cmds.textScrollList(box, query=True, selectIndexedItem=True) or []
+        found = [nodes[i - 1] for i in picked if cmds.objExists(nodes[i - 1])]
+        if found:
+            cmds.select(found, replace=True)
+
+    box = cmds.textScrollList(allowMultiSelection=True, append=lines or ["Nothing to fix."],
+                              selectCommand=pick, font="fixedWidthFont")
+    fix = cmds.button(label="Remove hidden old shapes ({})".format(len(hidden)),
+                      enable=bool(hidden), height=26,
+                      command=lambda *a: _ue_remove_hidden(self, targets, hidden))
+    again = cmds.button(label="Check again", height=26,
+                        command=lambda *a: _ue_check_run(self, targets))
+    close = cmds.button(label="Close", height=26,
+                        command=lambda *a: cmds.deleteUI(UE_CHECK_WIN))
+    cmds.formLayout(
+        form, edit=True,
+        attachForm=[(title, "top", 4), (title, "left", 4), (title, "right", 4),
+                    (box, "left", 4), (box, "right", 4),
+                    (fix, "left", 4), (fix, "bottom", 4),
+                    (again, "bottom", 4), (close, "bottom", 4), (close, "right", 4)],
+        attachControl=[(box, "top", 4, title), (box, "bottom", 4, fix)],
+        attachPosition=[(fix, "right", 2, 50), (again, "left", 2, 50),
+                        (again, "right", 2, 75), (close, "left", 2, 75)])
+    cmds.showWindow(win)
+    print("[EXPORT CHECK] " + head)
+    for line in lines:
+        print("[EXPORT CHECK] " + line)
+
+
 def _ue_build(self, parent):
     """Small row at the bottom of the panel (no frame)."""
     cmds.setParent(parent)
@@ -7059,16 +7241,20 @@ def _ue_build(self, parent):
         height=20, numberOfDivisions=100, parent=parent
     )
     tools = (
-        ("Mesh Pivot", self.unreal_mesh_pivot, 0, 37,
+        ("Mesh Pivot", self.unreal_mesh_pivot, 0, 28,
          "Origin = Maya pivot, for Unreal. Selected meshes and all "
          "their instances; nothing selected = whole scene. "
          "Deletes construction history."),
-        ("Group Pivot", self.unreal_group_pivot, 37, 76,
+        ("Group Pivot", self.unreal_group_pivot, 28, 58,
          "Origin = Maya pivot for the selected assembly groups. "
          "The parts inside do not move."),
-        ("Unlock", self.unreal_unlock, 76, 100,
+        ("Unlock", self.unreal_unlock, 58, 78,
          "Unlock the selected objects and remove keys that stop "
          "the pivot tools."),
+        ("Check", self.unreal_export_check, 78, 100,
+         "Export Check: finds what makes the FBX arrive wrong in "
+         "Unreal (hidden old shapes, history, pivot, empty mesh, "
+         "sizes). Selection, or whole scene if nothing selected."),
     )
     for label, callback, left, right, tip in tools:
         item = cmds.button(
@@ -7096,6 +7282,7 @@ PrecisionTransformLive.unreal_mesh_pivot = _ue_mesh_pivot
 PrecisionTransformLive.unreal_group_pivot = _ue_group_pivot
 PrecisionTransformLive.unreal_unlock = _ue_unlock
 PrecisionTransformLive._ue_build = _ue_build
+PrecisionTransformLive.unreal_export_check = _ue_export_check
 
 
 _INSTANCE = None
