@@ -5,7 +5,7 @@
 # ME_UV_DISPLAY_DENSITY_FIX
 
 # Written by the publish tool. Keep the format.
-__version__ = "1.0.7"
+__version__ = "1.0.8"
 UPDATE_REPO = "erenucum/precision-transform-live"
 
 import maya.cmds as cmds
@@ -4878,6 +4878,22 @@ class PrecisionTransformLive:
             parent=uv_root
         )
 
+        # Small helper: pick the corners, then CUT.
+
+        cmds.button(
+            label="SELECT 90\u00b0 EDGES",
+            height=20,
+            backgroundColor=inspect,
+            enableBackground=True,
+            annotation=(
+                "Selects only the real corner edges (60-120 degrees) "
+                "of the selected models. Lines on flat surfaces are "
+                "skipped, hard or soft."
+            ),
+            command=self.select_corner_edges,
+            parent=uv_root
+        )
+
         # CUT / SEW always side by side.
 
         pair_row(
@@ -7283,6 +7299,89 @@ PrecisionTransformLive.unreal_group_pivot = _ue_group_pivot
 PrecisionTransformLive.unreal_unlock = _ue_unlock
 PrecisionTransformLive._ue_build = _ue_build
 PrecisionTransformLive.unreal_export_check = _ue_export_check
+
+
+# ---------------------------------------------------------------
+# SELECT 90 EDGES (v1.0.8): corner edges by the real angle between
+# the two faces, so hard edges on a flat wall are not picked.
+# ---------------------------------------------------------------
+
+CE_MIN_ANGLE = 60.0
+CE_MAX_ANGLE = 120.0
+
+
+def _ce_corner_ids(shape):
+    sel = _sc_om.MSelectionList()
+    sel.add(shape)
+    path = sel.getDagPath(0)
+    mesh = _sc_om.MFnMesh(path)
+    world = _sc_om.MSpace.kWorld
+    normals = {}
+
+    def normal(face):
+        if face not in normals:
+            normals[face] = mesh.getPolygonNormal(face, world)
+        return normals[face]
+
+    ids = []
+    edge = _sc_om.MItMeshEdge(path)
+    while not edge.isDone():
+        faces = edge.getConnectedFaces()
+        if len(faces) == 2:
+            a, b = normal(faces[0]), normal(faces[1])
+            # Zero area faces have no direction.
+            if a.length() > 1e-6 and b.length() > 1e-6:
+                angle = _sc_om.MAngle(a.angle(b)).asDegrees()
+                if CE_MIN_ANGLE <= angle <= CE_MAX_ANGLE:
+                    ids.append(edge.index())
+        edge.next()
+    return ids
+
+
+def _ce_select(self, *args):
+    picked = (
+        cmds.ls(selection=True, long=True, objectsOnly=True)
+        or cmds.ls(hilite=True, long=True)
+        or []
+    )
+    shapes = cmds.ls(
+        picked, dag=True, type="mesh", long=True, noIntermediate=True
+    ) if picked else []
+    shapes = list(dict.fromkeys(shapes or []))
+
+    if not shapes:
+        self.warning("Select one or more polygon models.")
+        return
+
+    edges, owners, total = [], [], 0
+    for shape in shapes:
+        ids = _ce_corner_ids(shape)
+        if ids:
+            total += len(ids)
+            edges += _sc_ranges(shape + ".e", ids)
+            owners += cmds.listRelatives(
+                shape, parent=True, fullPath=True
+            ) or []
+
+    if not edges:
+        self.warning("No 90 degree edges found.")
+        return
+
+    cmds.undoInfo(openChunk=True, chunkName="ME Select 90 Edges")
+    try:
+        # Edge mode, so CUT / SEW and Shift-click work right away.
+        cmds.selectMode(component=True)
+        cmds.selectType(allComponents=False)
+        cmds.selectType(polymeshEdge=True)
+        cmds.hilite(owners, replace=True)
+        cmds.select(edges, replace=True)
+    finally:
+        cmds.undoInfo(closeChunk=True)
+
+    self.info("{} corner edge(s) selected".format(total))
+
+
+PrecisionTransformLive.select_corner_edges = _ce_select
 
 
 _INSTANCE = None

@@ -1,5 +1,5 @@
 {
-  "version": "1.0.7",
-  "notes": "UNREAL OPTIMIZE: new Check button (Export Check). Finds what makes an FBX arrive wrong in Unreal: hidden old shapes (FBX exports them instead of the real mesh), construction history, empty meshes, pivot not at origin, modular sizes not on whole cm. One click removes the hidden old shapes.",
-  "sha256": "bedd017c9cc7b1573a1d9ba01e60929d76f9023a16feb9227d502ce7d6218d69"
+  "version": "1.0.8",
+  "notes": "UV TOOLS: new small SELECT 90 EDGES button above CUT / SEW. Selects only the real corner edges of the selected models (60-120 degrees). Lines on flat surfaces are skipped, even if they are hard edges.",
+  "sha256": "9a3f14a34bd52708dd4a5daf8c18e9ee2c4627cb115f521a597801f00af884c8"
 }
