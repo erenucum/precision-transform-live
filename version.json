@@ -1,5 +1,5 @@
 {
-  "version": "1.0.8",
-  "notes": "UV TOOLS: new small SELECT 90 EDGES button above CUT / SEW. Selects only the real corner edges of the selected models (60-120 degrees). Lines on flat surfaces are skipped, even if they are hard edges.",
-  "sha256": "9a3f14a34bd52708dd4a5daf8c18e9ee2c4627cb115f521a597801f00af884c8"
+  "version": "1.1.1",
+  "notes": "New look in Maya's own greys, shared with Edge Damage. The panel follows the width of the dock. BOX was removed.",
+  "sha256": "375b9fe68fc0e42ff171abc407d681fd767d7e906d2a892c4cfab15c2bb8582d"
 }

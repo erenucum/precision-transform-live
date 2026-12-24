@@ -5,19 +5,616 @@
 # ME_UV_DISPLAY_DENSITY_FIX
 
 # Written by the publish tool. Keep the format.
-__version__ = "1.0.8"
+__version__ = "1.1.1"
 UPDATE_REPO = "erenucum/precision-transform-live"
 
 import maya.cmds as cmds
 import maya.mel as mel
 import maya.OpenMayaUI as omui
+from maya import utils
 
 try:
     from PySide6 import QtCore, QtWidgets, QtGui
-    from shiboken6 import wrapInstance
+    from shiboken6 import delete, isValid, wrapInstance
 except ImportError:
     from PySide2 import QtCore, QtWidgets, QtGui
-    from shiboken2 import wrapInstance
+    from shiboken2 import delete, isValid, wrapInstance
+
+
+def _face_groups(path, count):
+    """Shading group name of every face (None = no material), from the
+    members of the materials' sets. Not MFnMesh.getConnectedShaders: it
+    freed memory twice and crashed Maya."""
+    import re
+
+    full = path.fullPathName()
+    mine = (full, full.rsplit("|", 1)[0])           # members are named by shape or by object
+    tails = tuple(x.rsplit("|", 1)[1] for x in mine)
+    result = [None] * count
+    whole = None
+    engines = cmds.listConnections(
+        full, source=False, destination=True, type="shadingEngine"
+    ) or []
+
+    for group in sorted(set(engines)):
+        for item in cmds.sets(group, query=True) or []:
+            name, _, comp = item.partition(".")
+
+            if name.rsplit("|", 1)[-1] not in tails:
+                continue                            # quick look first: a set can hold a whole scene
+
+            if (cmds.ls(name, long=True) or [""])[0] not in mine:
+                continue
+
+            if not comp:
+                whole = group
+                continue
+
+            hit = re.match(r"f\[(\d+|\*)(?::(\d+))?\]$", comp)
+
+            if not hit:
+                continue
+
+            first, last = hit.groups()
+
+            if first == "*":
+                first, last = 0, count - 1
+
+            for face in range(int(first), min(int(last or first), count - 1) + 1):
+                result[face] = group
+
+    return [x or whole for x in result]
+
+
+# ---- shared look (from ORTAK/me_ui.py) ----
+# Shared look of Eren's Maya tools (Precision Transform LIVE, ME Edge Damage).
+# Pasted into both release files by their build scripts: edit it here only.
+# Everything arranges itself by the width of the dock: Ui*Box.arrange(width) -> height.
+
+# The first one is the blue Maya itself uses for what is selected.
+UI_ACCENTS = (("Maya", "#5285a6"), ("Bronze", "#a5815c"), ("Sage", "#6f9278"),
+              ("Violet", "#8479a8"), ("Rose", "#a8666f"), ("Grey", "#8c8c8c"))
+UI_OPTION = "METoolsAccent"                 # optionVar shared by the tools
+UI_ROOT = "METools"                         # object name of every panel with this look
+UI_TONES = {"topology": "#6c8ea3", "creation": "#7b9a88", "inspect": "#908ba3", "uv": "#7d8cab"}
+UI_AXES = ("#d8685f", "#7fb35f", "#5b93d6")
+
+
+def ui_accent():
+    name = cmds.optionVar(query=UI_OPTION) if cmds.optionVar(exists=UI_OPTION) else ""
+    return dict(UI_ACCENTS).get(name, UI_ACCENTS[0][1])
+
+
+def ui_greys():
+    """The greys of the panel, made from Maya's own window colour so both look like one program."""
+    app = QtWidgets.QApplication.instance()
+    v = app.palette().color(QtGui.QPalette.Window).lightness() if app else 68
+    if not 40 <= v <= 100:                  # not inside Maya
+        v = 68
+    return dict((k, "#" + "%02x" % max(0, min(255, v + d)) * 3) for k, d in (
+        ("BG", 0), ("CARD", 7), ("LINE", -14), ("FIELD", -25), ("BTN", 25), ("OVER", 36), ("DOWN", -8),
+        ("OFF", 10), ("SOFT", 16), ("MAIN", 46), ("MAINOVER", 58), ("BAR", 40)))
+
+
+def ui_style():
+    c = QtGui.QColor(ui_accent())
+    style = """
+#METools, #METoolsPage { background:@BG; }
+#METools QLabel { color:#cccccc; background:transparent; }
+#METools QLabel#uiTitle { color:#e6e6e6; font-weight:bold; }
+#METools QLabel#uiDim { color:#a0a0a0; }
+#METools QLabel#uiStatus { background:@FIELD; border-radius:2px; padding:5px; }
+#METools QLabel#uiEditing { color:#ffffff; background:@DIM; border-radius:2px; padding:5px; }
+#METools QWidget#uiHead { background:@BG; border-bottom:1px solid @LINE; }
+#METools QWidget#uiCard { background:@CARD; border:none; border-radius:3px; }
+#METools QPushButton { color:#eeeeee; background:@BTN; border:1px solid @BTN; border-radius:2px;
+    padding:4px 8px; min-height:16px; }
+#METools QPushButton:hover { background:@OVER; border-color:@OVER; }
+#METools QPushButton:pressed { background:@DOWN; border-color:@DOWN; }
+#METools QPushButton:disabled { color:#808080; background:@OFF; border-color:@OFF; }
+#METools QPushButton:focus { border-color:@ACC; }
+#METools QPushButton[tone="topology"] { border-left:2px solid #6c8ea3; }
+#METools QPushButton[tone="creation"] { border-left:2px solid #7b9a88; }
+#METools QPushButton[tone="inspect"] { border-left:2px solid #908ba3; }
+#METools QPushButton[tone="uv"] { border-left:2px solid #7d8cab; }
+#METools QPushButton[tone="main"] { background:@MAIN; color:#ffffff; border:1px solid @MAIN; font-weight:bold;
+    padding:6px; }
+#METools QPushButton[tone="main"]:hover { background:@MAINOVER; border-color:@MAINOVER; }
+#METools QPushButton[tone="main"]:pressed { background:@DOWN; border-color:@DOWN; }
+#METools QPushButton[tone="main"]:disabled { background:@OFF; color:#808080; border-color:@OFF; }
+#METools QPushButton[tone="quiet"] { background:@SOFT; border:1px solid @SOFT; color:#d0d0d0; }
+#METools QPushButton[tone="quiet"]:hover { background:@OVER; border-color:@OVER; color:#ffffff; }
+#METools QPushButton[tone="quiet"]:pressed { background:@DOWN; border-color:@DOWN; }
+#METools QPushButton[tone="quiet"]:disabled { background:@OFF; border-color:@OFF; color:#7a7a7a; }
+#METools QPushButton[tone="switch"] { background:@SOFT; border:1px solid @SOFT; color:#d0d0d0; }
+#METools QPushButton[tone="switch"]:hover { background:@OVER; border-color:@OVER; }
+#METools QPushButton[tone="switch"]:checked { background:@SEL; border-color:@SEL; color:#ffffff; }
+#METools QPushButton#uiFold { background:transparent; border:none; color:#dddddd; font-weight:bold;
+    text-align:left; padding:2px 0px; }
+#METools QPushButton#uiFold:hover { color:#ffffff; }
+#METools QToolButton { color:#b4b4b4; background:transparent; border:none; border-radius:2px; font-size:13px;
+    padding:2px; }
+#METools QToolButton:hover { color:#ffffff; background:@BTN; }
+#METools QToolButton::menu-indicator { image:none; width:0px; }
+#METools QAbstractSpinBox, #METools QComboBox, #METools QLineEdit { color:#eeeeee; background:@FIELD;
+    border:1px solid @FIELD; border-radius:2px; padding:3px 5px; min-height:16px;
+    selection-background-color:@ACC; selection-color:#ffffff; }
+#METools QAbstractSpinBox:hover, #METools QComboBox:hover, #METools QLineEdit:hover { border-color:@BTN; }
+#METools QAbstractSpinBox:focus, #METools QComboBox:focus, #METools QLineEdit:focus { border-color:@ACC; }
+#METools QComboBox { background:@BTN; border-color:@BTN; }
+#METools QComboBox:hover { background:@OVER; }
+#METools QComboBox::drop-down { border:none; width:16px; }
+#METools QComboBox::down-arrow { image:none; }
+#METools QComboBox QAbstractItemView { color:#eeeeee; background:@FIELD; border:1px solid @LINE;
+    selection-background-color:@SEL; selection-color:#ffffff; }
+#METools QSlider { min-height:18px; background:transparent; }
+#METools QSlider::groove:horizontal { height:4px; background:@FIELD; border-radius:2px; }
+#METools QSlider::sub-page:horizontal { background:@ACC; border-radius:2px; }
+#METools QSlider::handle:horizontal { width:8px; height:14px; margin:-5px 0px; border-radius:2px; background:#bdbdbd; }
+#METools QSlider::handle:horizontal:hover { background:#e0e0e0; }
+#METools QCheckBox { color:#cccccc; background:transparent; }
+#METools QListWidget, #METools QTreeWidget { background:@FIELD; alternate-background-color:@LINE; color:#dddddd;
+    border:none; border-radius:2px; outline:none; }
+#METools QListWidget::item { padding:4px 5px; }
+#METools QListWidget::item:selected, #METools QTreeWidget::item:selected { background:@SEL; color:#ffffff; }
+#METools QHeaderView::section { background:@CARD; color:#bbbbbb; border:none; padding:4px; }
+#METools QScrollArea { background:transparent; border:none; }
+#METools QScrollBar:vertical { background:transparent; width:8px; margin:0px; }
+#METools QScrollBar::handle:vertical { background:@BAR; border-radius:2px; min-height:24px; margin:0px 1px; }
+#METools QScrollBar::handle:vertical:hover { background:@MAINOVER; }
+#METools QScrollBar::add-line, #METools QScrollBar::sub-line { height:0px; }
+#METools QScrollBar::add-page, #METools QScrollBar::sub-page { background:transparent; }
+"""
+    greys = ui_greys()
+    greys.update(ACC=c.name(), SEL=c.darker(112).name(), DIM=c.darker(150).name())
+    for k in sorted(greys, key=len, reverse=True):          # MAINOVER before MAIN
+        style = style.replace("@" + k, greys[k])
+    return style
+
+
+def ui_set_accent(name):
+    """Choose the accent colour. Every open tool with this look follows at once."""
+    cmds.optionVar(stringValue=(UI_OPTION, name))
+    style = ui_style()
+    for w in QtWidgets.QApplication.allWidgets():
+        if w.objectName() == UI_ROOT:
+            w.setStyleSheet(style)
+            for child in w.findChildren(QtWidgets.QWidget):
+                QtWidgets.QWidget.update(child)     # lists have an update() of their own
+
+
+def ui_height(widget, width):
+    if isinstance(widget, UiBox):
+        return widget.arrange(width, False)
+    widget.ensurePolished()
+    h = widget.heightForWidth(width) if widget.hasHeightForWidth() else widget.sizeHint().height()
+    return max(widget.minimumHeight(), min(h, widget.maximumHeight()))
+
+
+class UiBox(QtWidgets.QWidget):
+    """Base: places its children itself, top to bottom, for any width."""
+
+    def __init__(self, items=(), gap=5):
+        super().__init__()
+        self.items, self.gap = [], gap
+        for w in items:
+            self.add(w)
+
+    def add(self, w):
+        w.setParent(self)
+        self.items.append(w)
+        return w
+
+    def shown(self):
+        return [w for w in self.items if not w.isHidden()]
+
+    def event(self, e):
+        if e.type() == QtCore.QEvent.LayoutRequest:         # a child was shown, hidden or has new text
+            top = self.parent()
+            while top is not None and not isinstance(top, UiScroll):
+                top = top.parent()
+            if top is not None:
+                top.later.start()
+        return super().event(e)
+
+    def sizeHint(self):
+        w = self.width() if self.width() > 60 else 240
+        return QtCore.QSize(w, self.arrange(w, False))
+
+    def minimumSizeHint(self):
+        return QtCore.QSize(40, 10)
+
+    @staticmethod
+    def put(w, x, y, width, height):
+        w.setGeometry(int(x), int(y), int(max(1, width)), int(height))
+        if isinstance(w, UiBox):
+            w.arrange(int(max(1, width)), True)
+
+
+class UiStack(UiBox):
+    """One under the other."""
+    pad = 0
+
+    def arrange(self, width, put=True):
+        y, first = self.pad, True
+        inner = max(1, width - 2 * self.pad)
+        for w in self.shown():
+            y += 0 if first else self.gap
+            first = False
+            h = ui_height(w, inner)
+            if put:
+                self.put(w, self.pad, y, inner, h)
+            y += h
+        return y + self.pad
+
+
+class UiGrid(UiBox):
+    """As many equal columns as fit. cell: the narrowest column, else from the longest text.
+    The rows are filled evenly: 4 things become 4, 2 + 2 or 1 + 1 + 1 + 1."""
+
+    def __init__(self, items=(), cell=0, gap=5, most=99):
+        super().__init__(items, gap)
+        self.cell, self.most = cell, most
+
+    def arrange(self, width, put=True):
+        items = self.shown()
+        if not items:
+            return 0
+        cell = self.cell
+        if not cell:
+            for w in items:
+                w.ensurePolished()
+            cell = max(w.sizeHint().width() for w in items)
+        cols = max(1, min(self.most, len(items), int((width + self.gap) // (cell + self.gap))))
+        rows = -(-len(items) // cols)
+        y = at = 0
+        for r in range(rows):
+            n = len(items) // rows + (1 if r < len(items) % rows else 0)
+            line, at = items[at:at + n], at + n
+            wide = (width - self.gap * (n - 1)) / float(n)
+            h = max(ui_height(w, int(wide)) for w in line)
+            if put:
+                for k, w in enumerate(line):
+                    x0, x1 = round(k * (wide + self.gap)), round(k * (wide + self.gap) + wide)
+                    self.put(w, x0, y, x1 - x0, h)
+            y += h + self.gap
+        return y - self.gap
+
+
+class UiRow(UiBox):
+    """Side by side: (widget, share). Share 0 = as wide as it needs. Too narrow: under each other."""
+
+    def __init__(self, parts, gap=5, wrap=0):
+        super().__init__([w for w, _ in parts], gap)
+        self.share, self.wrap = [s for _, s in parts], wrap
+
+    def arrange(self, width, put=True):
+        items = [(w, s) for w, s in zip(self.items, self.share) if not w.isHidden()]
+        if not items:
+            return 0
+        if width < self.wrap:
+            y = 0
+            for w, _ in items:
+                h = ui_height(w, width)
+                if put:
+                    self.put(w, 0, y, width, h)
+                y += h + self.gap
+            return y - self.gap
+        for w, _ in items:
+            w.ensurePolished()
+        fixed = [0 if s else max(w.minimumWidth(), min(w.sizeHint().width(), w.maximumWidth())) for w, s in items]
+        free = max(0, width - sum(fixed) - self.gap * (len(items) - 1))
+        total = float(sum(s for _, s in items)) or 1.0
+        wide = [f or free * s / total for f, (_, s) in zip(fixed, items)]
+        high = [ui_height(w, int(v)) for (w, _), v in zip(items, wide)]
+        x = 0.0
+        for (w, _), v, h in zip(items, wide, high):
+            if put:
+                self.put(w, round(x), (max(high) - h) // 2, round(x + v) - round(x), h)
+            x += v + self.gap
+        return max(high)
+
+
+class UiFold(QtWidgets.QPushButton):
+    """Title of a card. Click: open or close it."""
+
+    def paintEvent(self, e):
+        super().paintEvent(e)
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.Antialiasing)
+        p.setPen(QtGui.QPen(QtGui.QColor("#a8a8a8"), 1.6))
+        x, y = self.width() - 9, self.height() / 2.0
+        pts = [(-4, -2), (0, 2), (4, -2)] if self.isChecked() else [(-2, -4), (2, 0), (-2, 4)]
+        p.drawPolyline(QtGui.QPolygonF([QtCore.QPointF(x + a, y + b) for a, b in pts]))
+        p.end()
+
+
+class UiCard(UiStack):
+    """A titled block. key: remembers if it is open."""
+    pad = 8
+
+    def __init__(self, title, items=(), key="", is_open=True, gap=6):
+        super().__init__((), gap)
+        self.setObjectName("uiCard")
+        self.setAttribute(QtCore.Qt.WA_StyledBackground, True)
+        self.key = "METoolsCard_" + key if key else ""
+        self.head = UiFold(title)
+        self.head.setObjectName("uiFold")
+        self.head.setCheckable(True)
+        self.head.setFocusPolicy(QtCore.Qt.NoFocus)
+        self.head.setCursor(QtCore.Qt.PointingHandCursor)
+        self.add(self.head)
+        self.page = self.add(UiStack(items, gap))
+        if self.key and cmds.optionVar(exists=self.key):
+            is_open = bool(cmds.optionVar(query=self.key))
+        self.head.setChecked(is_open)
+        self.page.setVisible(is_open)
+        self.head.toggled.connect(self.toggle)
+
+    def toggle(self, on):
+        self.page.setVisible(on)
+        if self.key:
+            cmds.optionVar(intValue=(self.key, int(on)))
+
+
+class UiCards(UiBox):
+    """The cards of a panel: one column, or two and three in a wide dock."""
+    pad = 6
+
+    def arrange(self, width, put=True):
+        inner = max(1, width - 2 * self.pad)
+        items = self.shown()
+        cols = max(1, min(3, len(items), (inner + self.gap) // (330 + self.gap)))
+        wide = (inner - self.gap * (cols - 1)) // cols
+        ends = [self.pad] * cols
+        for w in items:
+            c = ends.index(min(ends))
+            h = ui_height(w, wide)
+            if put:
+                self.put(w, self.pad + c * (wide + self.gap), ends[c], wide, h)
+            ends[c] += h + self.gap
+        return max(ends) - self.gap + self.pad
+
+
+class UiScroll(QtWidgets.QScrollArea):
+    """Scrolls the cards. The place of the scroll bar is always kept free, so nothing jumps."""
+
+    def __init__(self, cards):
+        super().__init__()
+        self.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+        self.setFrameShape(QtWidgets.QFrame.NoFrame)
+        self.setFocusPolicy(QtCore.Qt.NoFocus)
+        self.viewport().setAutoFillBackground(False)
+        self.later = QtCore.QTimer(self)
+        self.later.setSingleShot(True)
+        self.later.setInterval(0)
+        self.later.timeout.connect(self.relayout)
+        self.cards = cards
+        cards.setObjectName("METoolsPage")
+        self.setWidget(cards)
+        cards.setAutoFillBackground(False)
+
+    def relayout(self):
+        w = max(60, self.width() - 6)
+        self.cards.resize(w, self.cards.arrange(w, False))
+        self.cards.arrange(w, True)
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self.relayout()
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        self.relayout()
+        self.later.start()
+
+    def minimumSizeHint(self):
+        return QtCore.QSize(120, 40)
+
+
+class UiCombo(QtWidgets.QComboBox):
+    """Drop-down that does not change when you scroll over it."""
+
+    def __init__(self, values=(), tip=""):
+        super().__init__()
+        self.addItems([str(v) for v in values])
+        self.setToolTip(tip)
+
+    def wheelEvent(self, e):
+        e.ignore()
+
+    def paintEvent(self, e):
+        super().paintEvent(e)
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.Antialiasing)
+        p.setPen(QtGui.QPen(QtGui.QColor("#a8a8a8"), 1.5))
+        x, y = self.width() - 11, self.height() / 2.0
+        p.drawPolyline(QtGui.QPolygonF([QtCore.QPointF(x + a, y + b) for a, b in ((-3.5, -2), (0, 1.5), (3.5, -2))]))
+        p.end()
+
+
+class UiSwitch(QtWidgets.QCheckBox):
+    """On / off switch."""
+
+    def sizeHint(self):
+        m = self.fontMetrics()
+        return QtCore.QSize(38 + m.horizontalAdvance(self.text()), max(20, m.height() + 4))
+
+    def minimumSizeHint(self):
+        return QtCore.QSize(38, 20)
+
+    def hitButton(self, pos):
+        return self.rect().contains(pos)
+
+    def paintEvent(self, e):
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.Antialiasing)
+        y = self.height() / 2.0
+        p.setPen(QtCore.Qt.NoPen)
+        p.setBrush(QtGui.QColor(ui_accent() if self.isChecked() else ui_greys()["FIELD"]))
+        p.drawRoundedRect(QtCore.QRectF(0, y - 7, 28, 14), 7, 7)
+        p.setBrush(QtGui.QColor("#eeeeee" if self.isChecked() else "#a8a8a8"))
+        p.drawEllipse(QtCore.QPointF(21 if self.isChecked() else 7, y), 5, 5)
+        p.setPen(QtGui.QColor("#cccccc" if self.isEnabled() else "#808080"))
+        room = max(0, self.width() - 36)
+        text = self.fontMetrics().elidedText(self.text(), QtCore.Qt.ElideRight, room)
+        p.drawText(QtCore.QRectF(36, 0, room, self.height()), int(QtCore.Qt.AlignVCenter | QtCore.Qt.AlignLeft), text)
+        p.end()
+
+
+class UiNumber(QtWidgets.QDoubleSpinBox):
+    """Number field: Enter applies, a comma works like a point, the wheel does nothing."""
+    typed = QtCore.Signal(float)
+
+    def __init__(self, shown=3, low=-1e9, high=1e9, value=0.0, tip=""):
+        super().__init__()
+        self.shown_digits = shown
+        self.dirty = False
+        self.setLocale(QtCore.QLocale.c())
+        self.setDecimals(6)
+        self.setRange(low, high)
+        self.setValue(value)
+        self.setToolTip(tip)
+        self.setButtonSymbols(QtWidgets.QAbstractSpinBox.NoButtons)
+        self.setKeyboardTracking(False)
+        self.setMinimumWidth(30)
+        self.lineEdit().textEdited.connect(self._edited)
+        self.editingFinished.connect(self._done)
+
+    def _edited(self, _):
+        self.dirty = True
+
+    def _done(self):
+        if self.dirty:                      # leaving the field without typing changes nothing
+            self.dirty = False
+            self.typed.emit(self.value())
+
+    def show_value(self, value):
+        if abs(value - self.value()) > 5e-7 or self.dirty:
+            self.dirty = False
+            self.setValue(value)
+
+    def textFromValue(self, v):
+        return "{:.{}f}".format(v, self.shown_digits)
+
+    def valueFromText(self, text):
+        try:
+            return float(text.replace(",", "."))
+        except ValueError:
+            return self.value()
+
+    def validate(self, text, pos):
+        t = text.strip().replace(",", ".")
+        if t in ("", "-", "+", ".", "-.", "+."):
+            return QtGui.QValidator.Intermediate, text, pos
+        try:
+            v = float(t)
+        except ValueError:
+            return QtGui.QValidator.Invalid, text, pos
+        ok = self.minimum() <= v <= self.maximum()
+        return (QtGui.QValidator.Acceptable if ok else QtGui.QValidator.Intermediate), text, pos
+
+    def stepBy(self, n):
+        pass                                # arrow keys would move the model by surprise
+
+    def wheelEvent(self, e):
+        e.ignore()
+
+    def sizeHint(self):
+        return QtCore.QSize(64, super().sizeHint().height())
+
+
+class UiHead(QtWidgets.QWidget):
+    """Title bar. In a narrow dock the version makes room for the title."""
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        need = sum(w.sizeHint().width() + 3 for w in self.findChildren(QtWidgets.QToolButton))
+        need += self.name.sizeHint().width() + self.version.sizeHint().width() + 16
+        self.version.setVisible(self.width() >= need)
+
+
+def ui_button(text, call=None, tone="", tip=""):
+    b = QtWidgets.QPushButton(text)
+    if tone:
+        b.setProperty("tone", tone)
+    b.setToolTip(tip)
+    b.setMinimumWidth(1)
+    if call:
+        def click(*_):
+            b.clearFocus()                  # or the space bar would press it again
+            call()
+        b.clicked.connect(click)
+    return b
+
+
+def ui_label(text, name="", wrap=False):
+    w = QtWidgets.QLabel(text)
+    if name:
+        w.setObjectName(name)
+    w.setWordWrap(wrap)
+    w.setMinimumWidth(1)
+    return w
+
+
+def ui_small(text, tip, call=None):
+    b = QtWidgets.QToolButton()
+    b.setText(text)
+    b.setToolTip(tip)
+    b.setFocusPolicy(QtCore.Qt.NoFocus)
+    b.setFixedSize(22, 22)
+    if call:
+        b.clicked.connect(lambda *_: call())
+    return b
+
+
+def ui_dot(color, size=12):
+    pix = QtGui.QPixmap(size, size)
+    pix.fill(QtCore.Qt.transparent)
+    p = QtGui.QPainter(pix)
+    p.setRenderHint(QtGui.QPainter.Antialiasing)
+    p.setPen(QtCore.Qt.NoPen)
+    p.setBrush(QtGui.QColor(color))
+    p.drawEllipse(1, 1, size - 2, size - 2)
+    p.end()
+    return QtGui.QIcon(pix)
+
+
+def ui_head(title, version, buttons=()):
+    """Title bar with the colour menu. buttons: more small buttons on the right."""
+    head = UiHead()
+    head.setObjectName("uiHead")
+    head.setAttribute(QtCore.Qt.WA_StyledBackground, True)
+    row = QtWidgets.QHBoxLayout(head)
+    row.setContentsMargins(9, 5, 5, 5)
+    row.setSpacing(3)
+    name = ui_label(title, "uiTitle")
+    name.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
+    row.addWidget(name, 1)
+    head.name, head.version = name, ui_label("v" + version, "uiDim")
+    head.setToolTip("Version " + version)
+    row.addWidget(head.version)
+    colors = ui_small("\u25cf", "Colour of the tools")
+    menu = QtWidgets.QMenu(colors)
+    for label, value in UI_ACCENTS:
+        menu.addAction(ui_dot(value), label).triggered.connect(lambda *_, n=label: ui_set_accent(n))
+    colors.setMenu(menu)
+    colors.setPopupMode(QtWidgets.QToolButton.InstantPopup)
+    for b in (colors,) + tuple(buttons):
+        row.addWidget(b)
+    return head
+
+
+def ui_foot(update):
+    foot = QtWidgets.QWidget()
+    row = QtWidgets.QHBoxLayout(foot)
+    row.setContentsMargins(9, 2, 6, 6)
+    row.addWidget(ui_label("by Muhammed Eren", "uiDim"), 1)
+    # deferred: the update replaces this panel, never while its own button is still clicking
+    row.addWidget(ui_button("UPDATE", lambda: utils.executeDeferred(update), "quiet", "Look for a newer version."))
+    return foot
+
+# ---- end of look ----
 
 
 class PrecisionTransformLive:
@@ -27,7 +624,8 @@ class PrecisionTransformLive:
 
     def __init__(self):
         self.fields = []
-        self.qt_fields = []
+        self.panel = None
+        self.quit_job = None
         self.updating = False
         self.last_state = None
 
@@ -40,7 +638,15 @@ class PrecisionTransformLive:
         self.refresh()
 
     def stop(self):
+        """Take the panel down while Maya and Python are both alive."""
         self.timer.stop()
+        job, self.quit_job = self.quit_job, None
+        if job and cmds.scriptJob(exists=job):
+            cmds.evalDeferred(lambda: cmds.scriptJob(exists=job) and cmds.scriptJob(kill=job, force=True))
+        panel, self.panel = self.panel, None
+        if panel is not None and isValid(panel):
+            panel.hide()
+            delete(panel)
 
     # ----------------------------
     # SELECTION
@@ -157,11 +763,8 @@ class PrecisionTransformLive:
     # ----------------------------
 
     def mode(self):
-        return cmds.radioButtonGrp(
-            self.mode_control,
-            query=True,
-            select=True
-        )
+        """1 = absolute, 2 = offset"""
+        return 1 if self.absolute.isChecked() else 2
 
     def is_editing(self):
         focus = QtWidgets.QApplication.focusWidget()
@@ -169,10 +772,7 @@ class PrecisionTransformLive:
         if focus is None:
             return False
 
-        for field in self.qt_fields:
-            if field is None:
-                continue
-
+        for field in self.fields:
             if focus == field or field.isAncestorOf(focus):
                 return True
 
@@ -185,11 +785,7 @@ class PrecisionTransformLive:
             for field, value in zip(
                 self.fields, values
             ):
-                cmds.floatField(
-                    field,
-                    edit=True,
-                    value=value
-                )
+                field.show_value(value)
         finally:
             self.updating = False
 
@@ -197,8 +793,8 @@ class PrecisionTransformLive:
         if self.updating:
             return
 
-        if not cmds.workspaceControl(
-            self.NAME, exists=True
+        if self.panel is None or not isValid(self.panel) or not (
+            cmds.workspaceControl(self.NAME, exists=True)
         ):
             self.stop()
             return
@@ -268,11 +864,7 @@ class PrecisionTransformLive:
             if "." not in items[0]:
                 items = self.top_objects(items)
 
-            value = cmds.floatField(
-                self.fields[axis],
-                query=True,
-                value=True
-            )
+            value = self.fields[axis].value()
 
             if self.mode() == 1:
                 delta = value - current[axis]
@@ -886,19 +1478,9 @@ class PrecisionTransformLive:
         return cmds.ls(mesh, long=True)[0], ids
 
     def _face_material(self, mesh, face):
-        import maya.api.OpenMaya as om
-
         fn = self._mesh_fn(mesh)
-        groups, indices = fn.getConnectedShaders(
-            fn.dagPath().instanceNumber()
-        )
-
-        if face < len(indices) and indices[face] >= 0:
-            return om.MFnDependencyNode(
-                groups[indices[face]]
-            ).name()
-
-        return None
+        groups = _face_groups(fn.dagPath(), fn.numPolygons)
+        return groups[face] if face < len(groups) else None
 
     def _fill_material(self, mesh, material):
         """Faces made by Bridge must not stay without material."""
@@ -906,13 +1488,11 @@ class PrecisionTransformLive:
             return
 
         fn = self._mesh_fn(mesh)
-        _, indices = fn.getConnectedShaders(
-            fn.dagPath().instanceNumber()
-        )
+        groups = _face_groups(fn.dagPath(), fn.numPolygons)
 
         missing = [
             "{}.f[{}]".format(fn.fullPathName(), i)
-            for i, index in enumerate(indices) if index < 0
+            for i, group in enumerate(groups) if group is None
         ]
 
         if missing:
@@ -1725,18 +2305,6 @@ class PrecisionTransformLive:
     # UI
     # ----------------------------
 
-    def make_button(
-        self, label, command, color, annotation
-    ):
-        return cmds.button(
-            label=label,
-            height=32,
-            backgroundColor=color,
-            enableBackground=True,
-            annotation=annotation,
-            command=command
-        )
-
     def duplicate_faces(self, *args):
         import re
 
@@ -1916,272 +2484,6 @@ class PrecisionTransformLive:
         else:
             self.info(
                 "Duplicate Face created"
-            )
-
-    def create_box(self, *args):
-        import maya.cmds as cmds
-        import maya.mel as mel
-        import maya.utils
-
-        # ------------------------------------
-        # CLEAN PREVIOUS BOX WATCHERS
-        # ------------------------------------
-
-        def kill_jobs():
-            jobs = getattr(self, "_me_box_jobs", [])
-            self._me_box_jobs = []
-
-            for job in jobs:
-                try:
-                    if cmds.scriptJob(exists=job):
-                        cmds.scriptJob(
-                            kill=job,
-                            force=True
-                        )
-                except Exception:
-                    pass
-
-        kill_jobs()
-
-        # ------------------------------------
-        # FIND VISIBLE POLYGON MESHES
-        # ------------------------------------
-
-        def is_visible(path):
-            parts = path.split("|")
-            current = ""
-
-            for part in parts:
-                if not part:
-                    continue
-
-                current += "|" + part
-
-                if not cmds.objExists(current):
-                    return False
-
-                try:
-                    if cmds.attributeQuery(
-                        "visibility",
-                        node=current,
-                        exists=True
-                    ):
-                        if not cmds.getAttr(
-                            current + ".visibility"
-                        ):
-                            return False
-
-                    if cmds.attributeQuery(
-                        "overrideEnabled",
-                        node=current,
-                        exists=True
-                    ):
-                        enabled = cmds.getAttr(
-                            current + ".overrideEnabled"
-                        )
-
-                        if enabled and not cmds.getAttr(
-                            current + ".overrideVisibility"
-                        ):
-                            return False
-
-                except Exception:
-                    return False
-
-            return True
-
-        shapes = cmds.ls(
-            type="mesh",
-            long=True,
-            noIntermediate=True
-        ) or []
-
-        targets = []
-        seen = set()
-
-        for shape in shapes:
-            parents = cmds.listRelatives(
-                shape,
-                parent=True,
-                fullPath=True
-            ) or []
-
-            if not parents:
-                continue
-
-            obj = parents[0]
-
-            if obj in seen:
-                continue
-
-            if not is_visible(shape):
-                continue
-
-            seen.add(obj)
-            targets.append(obj)
-
-        if not targets:
-            self.warning(
-                "BOX: No visible polygon surfaces."
-            )
-            return
-
-        # Protect large Maya scenes from
-        # excessive live-surface activation.
-        MAX_LIVE_OBJECTS = 300
-
-        if len(targets) > MAX_LIVE_OBJECTS:
-            self.warning(
-                "BOX: Too many visible meshes ({}). "
-                "Temporarily hide unrelated objects "
-                "and try again.".format(len(targets))
-            )
-            return
-
-        # ------------------------------------
-        # REMEMBER EXISTING OBJECTS
-        # ------------------------------------
-
-        existing = set(
-            cmds.ls(
-                type="transform",
-                uuid=True
-            ) or []
-        )
-
-        # ------------------------------------
-        # CLEANUP AFTER CREATION
-        # ------------------------------------
-
-        def cleanup():
-            kill_jobs()
-
-            try:
-                cmds.makeLive(none=True)
-            except Exception:
-                pass
-
-        def get_new_selected_box():
-            selection = cmds.ls(
-                selection=True,
-                objectsOnly=True,
-                long=True
-            ) or []
-
-            for obj in selection:
-                if not cmds.objExists(obj):
-                    continue
-
-                uuids = cmds.ls(
-                    obj,
-                    uuid=True
-                ) or []
-
-                if not uuids:
-                    continue
-
-                if uuids[0] in existing:
-                    continue
-
-                shapes = cmds.listRelatives(
-                    obj,
-                    shapes=True,
-                    noIntermediate=True,
-                    fullPath=True
-                ) or []
-
-                if any(
-                    cmds.nodeType(s) == "mesh"
-                    for s in shapes
-                ):
-                    return obj
-
-            return None
-
-        # ------------------------------------
-        # START NATIVE INTERACTIVE BOX
-        # ------------------------------------
-
-        try:
-            # Clear old live surfaces.
-            cmds.makeLive(none=True)
-
-            # Make visible scene geometry live.
-            cmds.makeLive(*targets)
-
-            # Remove selection requirement.
-            cmds.select(clear=True)
-
-            # Enable Maya's native component
-            # preselection highlighting.
-            try:
-                cmds.selectPref(
-                    preSelectHilite=True,
-                    preSelectClosest=True
-                )
-            except Exception:
-                pass
-
-            # Original stable interactive cube.
-            mel.eval(
-                "setToolTo CreatePolyCubeCtx;"
-            )
-
-            creation_context = cmds.currentCtx()
-
-            # --------------------------------
-            # DETECT TOOL COMPLETION / EXIT
-            # --------------------------------
-
-            def check_tool_finished():
-                try:
-                    current = cmds.currentCtx()
-
-                    if current == creation_context:
-                        return
-
-                    new_box = get_new_selected_box()
-
-                    cleanup()
-
-                    if new_box:
-                        cmds.select(
-                            new_box,
-                            replace=True
-                        )
-
-                        self.info(
-                            "BOX completed - Make Live OFF"
-                        )
-
-                except Exception:
-                    cleanup()
-
-            def tool_changed():
-                maya.utils.executeDeferred(
-                    check_tool_finished
-                )
-
-            # Watch only during this box session.
-            job = cmds.scriptJob(
-                event=[
-                    "ToolChanged",
-                    tool_changed
-                ],
-                protected=False
-            )
-
-            self._me_box_jobs = [job]
-
-            self.info(
-                "BOX ready | Surface Snap | V: Vertex"
-            )
-
-        except Exception as exc:
-            cleanup()
-
-            self.warning(
-                "BOX failed: " + str(exc)
             )
 
     def smart_extrude(self, *args):
@@ -2842,25 +3144,18 @@ class PrecisionTransformLive:
 
         def get_assignments(dag, fn):
 
-            shaders, indices = fn.getConnectedShaders(
-                dag.instanceNumber()
-            )
+            groups = _face_groups(dag, fn.numPolygons)
 
-            groups = [
-                om.MFnDependencyNode(node).name()
-                for node in shaders
-            ]
+            if None in groups:
+                raise RuntimeError(
+                    "Mesh contains unassigned faces."
+                )
 
+            ids = {name: uuid(name) for name in set(groups)}
             result = defaultdict(list)
 
-            for fid, index in enumerate(indices):
-
-                if index < 0 or index >= len(groups):
-                    raise RuntimeError(
-                        "Mesh contains unassigned faces."
-                    )
-
-                result[uuid(groups[index])].append(fid)
+            for fid, name in enumerate(groups):
+                result[ids[name]].append(fid)
 
             return dict(result)
 
@@ -3363,21 +3658,9 @@ class PrecisionTransformLive:
 
         try:
 
-            resolution = int(
-                cmds.optionMenu(
-                    self._me_td_res_ui,
-                    q=True,
-                    value=True
-                )
-            )
+            resolution = int(self._me_td_res_ui.currentText())
 
-            target = float(
-                cmds.floatField(
-                    self._me_td_value_ui,
-                    q=True,
-                    value=True
-                )
-            )
+            target = self._me_td_value_ui.value()
 
             if resolution <= 0:
                 raise RuntimeError(
@@ -3393,11 +3676,7 @@ class PrecisionTransformLive:
 
             def report(message):
 
-                cmds.text(
-                    self._me_td_status_ui,
-                    e=True,
-                    label=message
-                )
+                self._me_td_status_ui.setText(message)
 
                 print("[ME Texel Density]", message)
 
@@ -3700,11 +3979,7 @@ class PrecisionTransformLive:
                     uv_area
                 )
 
-                cmds.floatField(
-                    self._me_td_value_ui,
-                    e=True,
-                    value=measured
-                )
+                self._me_td_value_ui.show_value(measured)
 
                 report(
                     'GET: {:.2f} px/cm'.format(measured)
@@ -3899,9 +4174,12 @@ class PrecisionTransformLive:
         if action in ("density_get", "density_set"):
             return self.me_density(action)
 
-        return self._me_uv_action_original(
-            action, *args
-        )
+        # one undo step for the whole button
+        cmds.undoInfo(openChunk=True, chunkName="ME UV " + action)
+        try:
+            return self._me_uv_action_original(action, *args)
+        finally:
+            cmds.undoInfo(closeChunk=True)
 
 
     def uv_check(self, *args):
@@ -4296,877 +4574,137 @@ class PrecisionTransformLive:
 
         cmds.showWindow(ui)
 
+    def make_panel(self):
+        """The whole panel as one Qt widget."""
+        b = ui_button
+
+        # -- live position
+        self.absolute = b("Absolute", None, "switch", "The fields show and set the world position.")
+        offset = b("Offset", None, "switch", "The fields move the selection by this much.")
+        group = QtWidgets.QButtonGroup(self.absolute)
+        for w in (self.absolute, offset):
+            w.setCheckable(True)
+            group.addButton(w)
+        offset.setChecked(True)
+        self.absolute.toggled.connect(self.change_mode)
+        self.fields, cells = [], []
+        for i, axis in enumerate("XYZ"):
+            letter = ui_label(axis)
+            letter.setStyleSheet("color:%s; font-weight:bold;" % UI_AXES[i])
+            field = UiNumber(3, tip="Type a value and press Enter.")
+            field.typed.connect(lambda _, k=i: self.apply(k))
+            self.fields.append(field)
+            cells.append((UiRow([(letter, 0), (field, 1)]), 1))
+        move = UiCard("Position", [UiGrid([self.absolute, offset], cell=60), UiRow(cells, wrap=240)], "pt_move")
+
+        model = UiCard("Modeling", [UiGrid([
+            b("Connect", self.connect_edges, "topology"),
+            b("Slice", self.slice_tool, "topology"),
+            b("Bridge", self.bridge_edges, "topology"),
+            b("Smart extrude", self.smart_extrude, "topology"),
+            b("Duplicate face", self.duplicate_faces, "creation"),
+            b("Edge to curve", self.edges_to_curve, "creation"),
+            b("Instance to object", self.instance_to_object, "creation")], cell=104)], "pt_model")
+
+        more = b("\u2261", self.scene_check_list, "inspect", "List of models with problems")
+        more.setFixedWidth(34)
+        check = UiCard("Check", [
+            UiRow([(b("Scene check", self.scene_check, "inspect"), 1), (more, 0)]),
+            UiGrid([b("Mesh check", self.mesh_check, "inspect"),
+                    b("Auto fix", self.auto_fix, "creation")])], "pt_check")
+
+        def uv(text, action, tip=""):
+            return b(text, lambda: self.me_uv_action(action), "uv", tip)
+
+        grid = UiCombo((8, 16, 32, 64, 128), "Squares on the checker map")
+        grid.setCurrentText(str(self.me_checker_grid_size()))
+        grid.currentTextChanged.connect(self.me_change_checker_grid)
+        uvs = UiCard("UV", [
+            UiGrid([b("UV editor", self.uv_editor, "inspect"),
+                    b("Checker map", self.me_checker, "inspect"),
+                    b("Distortion", self.me_uv_distortion, "inspect"),
+                    b("UV check", self.uv_check, "inspect")]),
+            UiRow([(ui_label("Checker squares"), 1), (grid, 0)]),
+            b("Select 90\u00b0 edges", self.select_corner_edges, "topology",
+              "Selects only the real corner edges (60-120 degrees) of the selected models. "
+              "Lines on flat surfaces are skipped, hard or soft."),
+            UiGrid([uv("Cut", "cut"), uv("Sew", "sew")], cell=60),
+            UiGrid([uv("Unfold", "unfold"), uv("Straighten", "straighten"), uv("Orient shells", "orient"),
+                    uv("Stack similar", "stack"), uv("Layout / pack", "layout")])], "pt_uv", False)
+
+        self._me_td_res_ui = UiCombo((512, 1024, 2048, 4096, 8192), "Texture size in pixels")
+        self._me_td_res_ui.setCurrentText("2048")
+        self._me_td_value_ui = UiNumber(4, 0.001, 1e6, 10.24, "Texture pixels on one centimetre")
+        self._me_td_value_ui.setMaximumWidth(84)
+        self._me_td_status_ui = ui_label("Ready - px/cm", "uiDim", True)
+        density = UiCard("Texel density", [
+            UiGrid([UiRow([(ui_label("Texture"), 1), (self._me_td_res_ui, 0)]),
+                    UiRow([(ui_label("Pixels per cm"), 1), (self._me_td_value_ui, 0)])], cell=170),
+            UiGrid([b(str(v), lambda v=v: self._me_td_value_ui.show_value(v), "quiet")
+                    for v in (2.56, 5.12, 10.24, 20.48)]),
+            UiGrid([uv("Get", "density_get", "Read the density of the selection."),
+                    uv("Set", "density_set", "Give the selection this density.")], cell=60),
+            self._me_td_status_ui], "pt_density", False)
+
+        unreal = UiCard("Unreal", [UiGrid([
+            b("Mesh pivot", self.unreal_mesh_pivot, "creation",
+              "Origin = Maya pivot, for Unreal. Selected meshes and all their instances; "
+              "nothing selected = whole scene. Deletes construction history."),
+            b("Group pivot", self.unreal_group_pivot, "creation",
+              "Origin = Maya pivot for the selected assembly groups. The parts inside do not move."),
+            b("Unlock", self.unreal_unlock, "creation",
+              "Unlock the selected objects and remove keys that stop the pivot tools."),
+            b("Export check", self.unreal_export_check, "inspect",
+              "Finds what makes the FBX arrive wrong in Unreal (hidden old shapes, history, pivot, "
+              "empty mesh, sizes). Selection, or whole scene if nothing selected.")])], "pt_unreal")
+
+        panel = QtWidgets.QWidget()
+        panel.setObjectName(UI_ROOT)
+        panel.setAttribute(QtCore.Qt.WA_StyledBackground, True)
+        panel.setStyleSheet(ui_style())
+        page = QtWidgets.QVBoxLayout(panel)
+        page.setContentsMargins(0, 0, 0, 0)
+        page.setSpacing(0)
+        page.addWidget(ui_head("PRECISION TRANSFORM", __version__))
+        page.addWidget(UiScroll(UiCards([move, model, check, uvs, density, unreal], 6)), 1)
+        page.addWidget(ui_foot(check_for_update))
+        return panel
+
     def build(self):
+        name = self.NAME
+        panel = self.make_panel()           # first: if this fails the old panel stays
 
-        self.fields = []
-        self.qt_fields = []
-
-        # Reuse existing workspace control.
-
-        if cmds.workspaceControl(
-            self.NAME, exists=True
-        ):
-
-            panel = self.NAME
-
-            cmds.workspaceControl(
-                panel,
-                edit=True,
-                retain=True,
-                visible=True
-            )
-
+        if cmds.workspaceControl(name, exists=True):
+            cmds.workspaceControl(name, edit=True, retain=True, visible=True)
         else:
-
-            panel = cmds.workspaceControl(
-                self.NAME,
-                label="Precision Transform LIVE",
-                retain=True,
-                floating=False,
-                initialWidth=235,
-                initialHeight=650
+            cmds.workspaceControl(
+                name, label="Precision Transform LIVE", retain=True, floating=False,
+                initialWidth=260, initialHeight=650
             )
-
-        # Remove old panel content, not the dock.
-
         try:
+            cmds.workspaceControl(name, edit=True, minimumWidth=180)
+        except (RuntimeError, TypeError):
+            pass
 
-            children = cmds.layout(
-                panel,
-                q=True,
-                childArray=True
-            ) or []
-
-            for child in children:
-
+        # Remove old panel content, not the dock. Up to v1.0.9 it was made of Maya layouts.
+        try:
+            for child in cmds.layout(name, q=True, childArray=True) or []:
                 if cmds.layout(child, exists=True):
                     cmds.deleteUI(child, layout=True)
-
         except Exception:
             pass
 
-
-        scroll = cmds.scrollLayout(
-            childResizable=True,
-            minChildWidth=175,
-            verticalScrollBarAlwaysVisible=False,
-            parent=panel
-        )
-
-        root = cmds.columnLayout(
-            adjustableColumn=True,
-            rowSpacing=6,
-            parent=scroll
-        )
-
-        # ---------------------------------------------
-        # COLOR SYSTEM
-        # ---------------------------------------------
-
-        topology = (0.255, 0.365, 0.427)
-        creation = (0.294, 0.408, 0.384)
-        inspect = (0.376, 0.365, 0.439)
-        uv_color = (0.325, 0.365, 0.465)
-        orange = (0.647, 0.486, 0.341)
-
-        # ---------------------------------------------
-        # XYZ TRANSFORM
-        # ---------------------------------------------
-
-
-        self.mode_control = cmds.radioButtonGrp(
-            numberOfRadioButtons=2,
-            labelArray2=["Absolute", "Offset"],
-            columnWidth2=(85, 85),
-            select=2,
-            changeCommand=self.change_mode,
-            parent=root
-        )
-
-        cmds.text(
-            label="LIVE WORLD POSITION",
-            font="boldLabelFont",
-            align="left",
-            height=24,
-            parent=root
-        )
-
-        xyz = cmds.formLayout(
-            parent=root,
-            height=26,
-            width=170,
-            numberOfDivisions=100
-        )
-
-        for index, axis in enumerate(
-            ["X", "Y", "Z"]
-        ):
-
-            left = round(index * 100 / 3)
-            right = round((index + 1) * 100 / 3)
-
-            axis_label = cmds.text(
-                label=axis,
-                width=12,
-                align="left",
-                parent=xyz
-            )
-
-            field = cmds.floatField(
-                value=0.0,
-                precision=3,
-                width=35,
-                backgroundColor=(
-                    0.208, 0.294, 0.341
-                ),
-                changeCommand=lambda *a, i=index:
-                    self.apply(i),
-                parent=xyz
-            )
-
-            self.fields.append(field)
-
-            cmds.formLayout(
-                xyz,
-                e=True,
-                attachForm=[
-                    (axis_label, "top", 4),
-                    (field, "top", 2),
-                    (field, "bottom", 2)
-                ],
-                attachPosition=[
-                    (axis_label, "left", 0, left),
-                    (field, "left", 14, left),
-                    (
-                        field,
-                        "right",
-                        4 if index < 2 else 0,
-                        right
-                    )
-                ]
-            )
-
-        cmds.setParent(root)
-
-        cmds.separator(
-            height=8,
-            style="in"
-        )
-
-        # ---------------------------------------------
-        # UI HELPERS
-        # ---------------------------------------------
-
-        def button(parent, label, callback, color):
-
-            return cmds.button(
-                label=label,
-                height=29,
-                backgroundColor=color,
-                enableBackground=True,
-                command=callback,
-                parent=parent
-            )
-
-        _me_grids = []
-        _me_resizing = False
-        _me_last_width = None
-
-        def responsive_grid(parent, tools):
-
-            form = cmds.formLayout(
-                parent=parent,
-                width=170,
-                height=max(30, len(tools) * 33 - 4),
-                numberOfDivisions=100
-            )
-
-            buttons = []
-
-            for label, callback, color in tools:
-
-                b = button(
-                    form,
-                    label,
-                    callback,
-                    color
-                )
-
-                buttons.append(b)
-
-            _me_grids.append((form, buttons))
-
-            # Start with a safe single column.
-            for i, b in enumerate(buttons):
-
-                cmds.formLayout(
-                    form,
-                    e=True,
-                    attachForm=[
-                        (b, "left", 0),
-                        (b, "right", 0),
-                        (b, "top", i * 33)
-                    ]
-                )
-
-            cmds.setParent(parent)
-
-            return form
-
-
-        def me_reflow(*args):
-
-            nonlocal _me_resizing
-            nonlocal _me_last_width
-
-            if _me_resizing:
-                return
-
-            if not cmds.scrollLayout(
-                scroll, exists=True
-            ):
-                return
-
-            _me_resizing = True
-
-            try:
-
-                available = cmds.scrollLayout(
-                    scroll,
-                    q=True,
-                    width=True
-                )
-
-                if available <= 1:
-                    return
-
-                if _me_last_width == available:
-                    return
-
-                _me_last_width = available
-
-                usable = max(140, available - 28)
-
-                # Adapt to dock width.
-                if usable >= 450:
-                    columns = 3
-                elif usable >= 285:
-                    columns = 2
-                else:
-                    columns = 1
-
-                button_height = 29
-                spacing = 4
-
-                for form, buttons in _me_grids:
-
-                    if not cmds.formLayout(
-                        form, exists=True
-                    ):
-                        continue
-
-                    count = len(buttons)
-
-                    if count == 0:
-                        continue
-
-                    cols = min(columns, count)
-
-                    rows = (
-                        count + cols - 1
-                    ) // cols
-
-                    height = (
-                        rows * button_height
-                        + (rows - 1) * spacing
-                    )
-
-                    for r in range(rows):
-
-                        row_buttons = buttons[
-                            r * cols:(r + 1) * cols
-                        ]
-
-                        row_count = len(row_buttons)
-
-                        for c, b in enumerate(row_buttons):
-
-                            left = round(
-                                100 * c / row_count
-                            )
-
-                            right = round(
-                                100 * (c + 1) / row_count
-                            )
-
-                            top = r * (
-                                button_height + spacing
-                            )
-
-                            cmds.formLayout(
-                                form,
-                                e=True,
-                                attachNone=[
-                                    (b, "bottom")
-                                ],
-                                attachForm=[
-                                    (b, "top", top)
-                                ],
-                                attachPosition=[
-                                    (
-                                        b,
-                                        "left",
-                                        0 if c == 0 else 2,
-                                        left
-                                    ),
-                                    (
-                                        b,
-                                        "right",
-                                        0 if c == row_count-1 else 2,
-                                        right
-                                    )
-                                ]
-                            )
-
-                    cmds.formLayout(
-                        form,
-                        e=True,
-                        height=height
-                    )
-
-            except Exception as exc:
-
-                _me_last_width = None
-                print("[ME Responsive]", str(exc))
-
-            finally:
-
-                _me_resizing = False
-
-
-        def pair_row(parent, tools, color):
-
-            form = cmds.formLayout(
-                height=29,
-                parent=parent
-            )
-
-            a = button(
-                form,
-                tools[0][0],
-                tools[0][1],
-                color
-            )
-
-            b = button(
-                form,
-                tools[1][0],
-                tools[1][1],
-                color
-            )
-
-            cmds.formLayout(
-                form,
-                edit=True,
-                attachForm=[
-                    (a, "left", 0),
-                    (a, "top", 0),
-                    (a, "bottom", 0),
-                    (b, "right", 0),
-                    (b, "top", 0),
-                    (b, "bottom", 0)
-                ],
-                attachPosition=[
-                    (a, "right", 2, 50),
-                    (b, "left", 2, 50)
-                ]
-            )
-
-            cmds.setParent(parent)
-
-        # ---------------------------------------------
-        # MODELING SECTION
-        # ---------------------------------------------
-
-        model_frame = cmds.frameLayout(
-            label="MODELING TOOLS",
-            collapsable=True,
-            collapse=False,
-            marginWidth=4,
-            marginHeight=5,
-            parent=root
-        )
-
-        model_root = cmds.columnLayout(
-            adjustableColumn=True,
-            rowSpacing=5,
-            parent=model_frame
-        )
-
-        responsive_grid(
-            model_root,
-            [
-                ("CONNECT",
-                 self.connect_edges, topology),
-
-                ("SLICE",
-                 self.slice_tool, topology),
-
-                ("BRIDGE",
-                 self.bridge_edges, topology),
-
-                ("SMART EXTRUDE",
-                 self.smart_extrude, topology),
-
-                ("DUPLICATE FACE",
-                 self.duplicate_faces, creation),
-
-                ("EDGE > CURVE",
-                 self.edges_to_curve, creation),
-
-                ("INSTANCE > OBJECT",
-                 self.instance_to_object, creation),
-
-                ("MESH CHECK",
-                 self.mesh_check, inspect)
-            ]
-        )
-
-        # SCENE CHECK [=] and AUTO FIX.
-        check_row = cmds.formLayout(
-            height=29,
-            numberOfDivisions=100,
-            parent=model_root
-        )
-
-        check_button = button(
-            check_row, "SCENE CHECK", self.scene_check, inspect
-        )
-
-        list_button = cmds.button(
-            label="\u2261",
-            height=29,
-            backgroundColor=inspect,
-            enableBackground=True,
-            annotation="List of models with problems",
-            command=self.scene_check_list,
-            parent=check_row
-        )
-
-        cmds.formLayout(
-            check_row,
-            edit=True,
-            attachForm=[
-                (check_button, "left", 0),
-                (check_button, "top", 0),
-                (check_button, "bottom", 0),
-                (list_button, "right", 0),
-                (list_button, "top", 0),
-                (list_button, "bottom", 0)
-            ],
-            attachNone=[(list_button, "left")],
-            attachControl=[(check_button, "right", 3, list_button)]
-        )
-
-        cmds.button(list_button, edit=True, width=34)
-        cmds.setParent(model_root)
-
-        button(
-            model_root,
-            "AUTO FIX",
-            self.auto_fix,
-            creation
-        )
-
-        # Keep orange BOX at bottom.
-
-        button(
-            model_root,
-            "BOX",
-            self.create_box,
-            orange
-        )
-
-        # Preserve optional dock save tool.
-
-        if hasattr(self, "save_dock"):
-
-            button(
-                model_root,
-                "SAVE DOCK POSITION",
-                self.save_dock,
-                inspect
-            )
-
-        cmds.setParent(root)
-
-        # ---------------------------------------------
-        # UV SECTION
-        # ---------------------------------------------
-
-        uv_frame = cmds.frameLayout(
-            label="UV TOOLS",
-            collapsable=True,
-            collapse=True,
-            marginWidth=4,
-            marginHeight=5,
-            parent=root
-        )
-
-        uv_root = cmds.columnLayout(
-            adjustableColumn=True,
-            rowSpacing=5,
-            parent=uv_frame
-        )
-
-        responsive_grid(
-            uv_root,
-            [
-                ("UV EDITOR",
-                 self.uv_editor, inspect),
-
-                ("CHECKER MAP",
-                 self.me_checker, inspect),
-
-                ("UV DISTORTION",
-                 self.me_uv_distortion, inspect),
-
-                ("UV CHECK",
-                 self.uv_check, inspect)
-            ]
-        )
-
-        checker_settings = cmds.frameLayout(
-            label="CHECKER SETTINGS",
-            collapsable=True,
-            collapse=True,
-            marginWidth=4,
-            marginHeight=5,
-            parent=uv_root
-        )
-
-        checker_settings_root = cmds.columnLayout(
-            adjustableColumn=True,
-            rowSpacing=4,
-            parent=checker_settings
-        )
-
-        checker_menu = cmds.optionMenu(
-            label="Grid",
-            parent=checker_settings_root
-        )
-
-        for grid_value in (8, 16, 32, 64, 128):
-
-            cmds.menuItem(
-                label=str(grid_value),
-                parent=checker_menu
-            )
-
-        cmds.optionMenu(
-            checker_menu,
-            edit=True,
-            value=str(self.me_checker_grid_size()),
-            changeCommand=self.me_change_checker_grid
-        )
-
-        cmds.setParent(uv_root)
-
-        cmds.separator(
-            height=6,
-            style="in",
-            parent=uv_root
-        )
-
-        # Small helper: pick the corners, then CUT.
-
-        cmds.button(
-            label="SELECT 90\u00b0 EDGES",
-            height=20,
-            backgroundColor=inspect,
-            enableBackground=True,
-            annotation=(
-                "Selects only the real corner edges (60-120 degrees) "
-                "of the selected models. Lines on flat surfaces are "
-                "skipped, hard or soft."
-            ),
-            command=self.select_corner_edges,
-            parent=uv_root
-        )
-
-        # CUT / SEW always side by side.
-
-        pair_row(
-            uv_root,
-            [
-                (
-                    "CUT",
-                    lambda *a:
-                        self.me_uv_action("cut")
-                ),
-                (
-                    "SEW",
-                    lambda *a:
-                        self.me_uv_action("sew")
-                )
-            ],
-            uv_color
-        )
-
-        # Responsive UV editing tools.
-
-        unwrap_tools = [
-            ("UNFOLD", "unfold"),
-            ("STRAIGHTEN UV", "straighten"),
-            ("ORIENT SHELLS", "orient"),
-            ("STACK SIMILAR", "stack"),
-            ("LAYOUT / PACK", "layout")
-        ]
-
-        responsive_grid(
-            uv_root,
-            [
-                (
-                    label,
-                    lambda *a, k=action:
-                        self.me_uv_action(k),
-                    uv_color
-                )
-                for label, action in unwrap_tools
-            ]
-        )
-
-        cmds.separator(
-            height=7,
-            style="in",
-            parent=uv_root
-        )
-
-        cmds.text(
-            label="TEXEL DENSITY",
-            align="left",
-            font="boldLabelFont",
-            height=22,
-            parent=uv_root
-        )
-
-        cmds.text(
-            label="Texture Resolution",
-            align="left",
-            height=18,
-            parent=uv_root
-        )
-
-        self._me_td_res_ui = cmds.optionMenu(
-            parent=uv_root,
-            height=25
-        )
-
-        for resolution in (
-            512, 1024, 2048, 4096, 8192
-        ):
-
-            cmds.menuItem(
-                label=str(resolution),
-                parent=self._me_td_res_ui
-            )
-
-        cmds.optionMenu(
-            self._me_td_res_ui,
-            e=True,
-            value="2048"
-        )
-
-        cmds.setParent(uv_root)
-
-        cmds.text(
-            label='Density (px/cm)',
-            align="left",
-            height=18,
-            parent=uv_root
-        )
-
-        self._me_td_value_ui = cmds.floatField(
-            value=10.24,
-            precision=4,
-            minValue=0.001,
-            height=28,
-            backgroundColor=(0.208, 0.294, 0.341),
-            parent=uv_root
-        )
-
-        # ---------------------------------------------
-        # QUICK DENSITY PRESETS
-        # ---------------------------------------------
-
-        def me_td_preset(value, *args):
-
-            cmds.floatField(
-                self._me_td_value_ui,
-                e=True,
-                value=float(value)
-            )
-
-        preset_form = cmds.formLayout(
-            height=25,
-            numberOfDivisions=100,
-            parent=uv_root
-        )
-
-        for index, value in enumerate(
-            (2.56, 5.12, 10.24, 20.48)
-        ):
-
-            preset_button = cmds.button(
-                label=str(value),
-                height=25,
-                backgroundColor=(0.325, 0.365, 0.465),
-                command=lambda *a, v=value:
-                    me_td_preset(v),
-                parent=preset_form
-            )
-
-            cmds.formLayout(
-                preset_form,
-                e=True,
-                attachForm=[
-                    (preset_button, "top", 0),
-                    (preset_button, "bottom", 0)
-                ],
-                attachPosition=[
-                    (
-                        preset_button,
-                        "left",
-                        0 if index == 0 else 2,
-                        index * 25
-                    ),
-                    (
-                        preset_button,
-                        "right",
-                        0 if index == 3 else 2,
-                        (index + 1) * 25
-                    )
-                ]
-            )
-
-        cmds.setParent(uv_root)
-
-        self._me_td_status_ui = cmds.text(
-            label='Ready - px/cm',
-            height=23,
-            align="left",
-            parent=uv_root
-        )
-
-        pair_row(
-            uv_root,
-            [
-                (
-                    "GET",
-                    lambda *a:
-                        self.me_uv_action(
-                            "density_get"
-                        )
-                ),
-                (
-                    "SET",
-                    lambda *a:
-                        self.me_uv_action(
-                            "density_set"
-                        )
-                )
-            ],
-            uv_color
-        )
-
-
-        # ---------------------------------------------
-        # UNREAL OPTIMIZE (small, v1.0.6+)
-        # ---------------------------------------------
-
-        self._ue_build(root)
-
-        # ---------------------------------------------
-        # VERSION / UPDATE
-        # ---------------------------------------------
-
-        cmds.setParent(root)
-
-        # Deferred: updating rebuilds this panel and
-        # deletes the button that started it.
-        button(
-            root,
-            "UPDATE  (v{})".format(__version__),
-            lambda *a: cmds.evalDeferred(check_for_update),
-            inspect
-        )
-
-        # ---------------------------------------------
-        # SIGNATURE
-        # ---------------------------------------------
-
-        cmds.setParent(root)
-
-        cmds.separator(
-            height=7,
-            style="in"
-        )
-
-        signature = cmds.text(
-            label="by Muhammed Eren",
-            align="right",
-            height=32,
-            parent=root
-        )
-
-        try:
-
-            ptr = omui.MQtUtil.findControl(signature)
-
-            if ptr:
-
-                widget = wrapInstance(
-                    int(ptr), QtWidgets.QWidget
-                )
-
-                widget.setStyleSheet(
-                    "color: #FFFFFF;"
-                    "font-style: italic;"
-                    "font-size: 16px;"
-                )
-
-        except Exception:
-            pass
-
-        # Keep existing live coordinate focus logic.
-
-        for field in self.fields:
-
-            ptr = omui.MQtUtil.findControl(field)
-
-            widget = (
-                wrapInstance(
-                    int(ptr),
-                    QtWidgets.QWidget
-                )
-                if ptr else None
-            )
-
-            self.qt_fields.append(widget)
-
-
-        # Reflow only when the dock changes size.
-        cmds.scrollLayout(
-            scroll,
-            edit=True,
-            resizeCommand=me_reflow
-        )
-
-        # Initial layout after Maya finishes docking.
-        cmds.evalDeferred(me_reflow)
-
-
-
+        holder = wrapInstance(int(omui.MQtUtil.findControl(name)), QtWidgets.QWidget)
+        for old in holder.findChildren(QtWidgets.QWidget, UI_ROOT):
+            if isValid(old):
+                old.hide()
+                delete(old)
+
+        layout = holder.layout() or QtWidgets.QVBoxLayout(holder)
+        layout.addWidget(panel)
+        self.panel = panel
+        # a Python panel that outlives Python crashes Maya on exit
+        self.quit_job = cmds.scriptJob(event=("quitApplication", self.stop))
 
 
 # ME_SCENE_CHECK_V1
@@ -5369,8 +4907,9 @@ def _sc_scan(shape):
         if vid not in nm_vertices_on_edges:
             r["nm_vertices"].append(vid)
 
-    _, shading = fn.getConnectedShaders(dag.instanceNumber())
-    r["no_material"] = [i for i, s in enumerate(shading) if s < 0]
+    r["no_material"] = [
+        i for i, s in enumerate(_face_groups(dag, len(counts))) if s is None
+    ]
 
     if fn.numUVs() == 0:
         r["no_uv"] = list(range(len(counts)))
@@ -6149,7 +5688,8 @@ class _SceneCheckWindow(QtWidgets.QDialog):
             pass
 
         super(_SceneCheckWindow, self).__init__(parent)
-        self.setObjectName("MESceneCheckWindow")
+        self.setObjectName(UI_ROOT)
+        self.setStyleSheet(ui_style())
         self.setWindowTitle("Scene Check")
         self.setWindowFlags(self.windowFlags() | QtCore.Qt.WindowType.Tool)
         self.resize(560, 560)
@@ -6169,13 +5709,13 @@ class _SceneCheckWindow(QtWidgets.QDialog):
         self.search.textChanged.connect(self.apply_filter)
         bar.addWidget(self.search, 1)
 
-        self.filter = QtWidgets.QComboBox()
+        self.filter = UiCombo()
         for key in ("all", "auto", "manual", "locked"):
             self.filter.addItem(key, key)
         self.filter.currentIndexChanged.connect(self.apply_filter)
         bar.addWidget(self.filter)
 
-        self.show_ignored = QtWidgets.QCheckBox("Show ignored")
+        self.show_ignored = UiSwitch("Show ignored")
         self.show_ignored.toggled.connect(self.recheck)
         bar.addWidget(self.show_ignored)
         layout.addLayout(bar)
@@ -6209,7 +5749,7 @@ class _SceneCheckWindow(QtWidgets.QDialog):
             "Open a model (arrow) to see its problems; click a problem "
             "to select its faces / edges.")
         hint.setWordWrap(True)
-        hint.setStyleSheet("color: #9a9a9a;")
+        hint.setObjectName("uiDim")
         layout.addWidget(hint)
 
         row = QtWidgets.QHBoxLayout()
@@ -7241,63 +6781,9 @@ def _ue_check_window(self, targets, rows, hidden):
         print("[EXPORT CHECK] " + line)
 
 
-def _ue_build(self, parent):
-    """Small row at the bottom of the panel (no frame)."""
-    cmds.setParent(parent)
-    cmds.separator(height=5, style="in", parent=parent)
-    cmds.text(
-        label="UNREAL OPTIMIZE",
-        font="smallPlainLabelFont",
-        align="left",
-        height=14,
-        parent=parent
-    )
-
-    row = cmds.formLayout(
-        height=20, numberOfDivisions=100, parent=parent
-    )
-    tools = (
-        ("Mesh Pivot", self.unreal_mesh_pivot, 0, 28,
-         "Origin = Maya pivot, for Unreal. Selected meshes and all "
-         "their instances; nothing selected = whole scene. "
-         "Deletes construction history."),
-        ("Group Pivot", self.unreal_group_pivot, 28, 58,
-         "Origin = Maya pivot for the selected assembly groups. "
-         "The parts inside do not move."),
-        ("Unlock", self.unreal_unlock, 58, 78,
-         "Unlock the selected objects and remove keys that stop "
-         "the pivot tools."),
-        ("Check", self.unreal_export_check, 78, 100,
-         "Export Check: finds what makes the FBX arrive wrong in "
-         "Unreal (hidden old shapes, history, pivot, empty mesh, "
-         "sizes). Selection, or whole scene if nothing selected."),
-    )
-    for label, callback, left, right, tip in tools:
-        item = cmds.button(
-            label=label,
-            height=20,
-            backgroundColor=(0.294, 0.408, 0.384),
-            enableBackground=True,
-            annotation=tip,
-            command=callback,
-            parent=row
-        )
-        cmds.formLayout(
-            row,
-            edit=True,
-            attachForm=[(item, "top", 0), (item, "bottom", 0)],
-            attachPosition=[
-                (item, "left", 0 if left == 0 else 1, left),
-                (item, "right", 0 if right == 100 else 1, right)
-            ]
-        )
-    cmds.setParent(parent)
-
-
 PrecisionTransformLive.unreal_mesh_pivot = _ue_mesh_pivot
 PrecisionTransformLive.unreal_group_pivot = _ue_group_pivot
 PrecisionTransformLive.unreal_unlock = _ue_unlock
-PrecisionTransformLive._ue_build = _ue_build
 PrecisionTransformLive.unreal_export_check = _ue_export_check
 
 
